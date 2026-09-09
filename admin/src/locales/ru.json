@@ -153,7 +153,18 @@
     "priceRemaining": "Остаток",
     "cleaningBufferHint": "Места заняты до {{until}} из-за уборки (+{{minutes}} мин после выезда)",
     "create": "Создать бронь",
-    "creating": "Создание…"
+    "creating": "Создание…",
+    "addRoom": "Добавить ещё номер",
+    "removeRoom": "Удалить номер",
+    "roomsSectionTitle": "Номера и расселение",
+    "roomsSectionSubtitle": "Если количество гостей превышает вместимость номера, добавьте дополнительные номера под одно имя",
+    "roomCardTitle": "Номер {{index}}",
+    "roomCapacityStatus": "Вместимость: {{capacity}} мест (до {{max}} с учётом +2). Занято: {{occupied}} мест.",
+    "roomExceedsCapacity": "Превышена вместимость номера (максимум {{max}} мест с учётом +2 дополнительных). Добавьте ещё номер для остальных гостей.",
+    "alreadySelectedInOther": "(уже выбран)",
+    "noAvailableRooms": "Нет свободных номеров на выбранные даты",
+    "totalGuestsSummary": "Всего гостей: {{adults}} взр., {{children}} дет., {{infants}} млад. ({{beds}} мест в {{roomsCount}} ном.)",
+    "roomPriceFormula": "{{number}}: {{adults}} взр × {{priceAdult}} + {{children}} реб × {{priceChild}} + {{infants}} млад × {{priceInfant}} = {{nightly}} × {{nights}} ноч. = {{total}}"
   },
   "bookingDetail": {
     "fallbackTitle": "Бронь",

@@ -15,7 +15,7 @@ import {
   StatusBadge,
   TextArea,
 } from '../components/ui';
-import { formatDate, formatDateTime, formatMoney } from '../lib/format';
+import { formatDate, formatDateTime, formatMoney, formatUzPhone } from '../lib/format';
 import { formatGuestName, splitGuestName } from '../lib/guest-name';
 import {
   paymentProviderLabel,
@@ -44,7 +44,7 @@ export function CustomerDetailPage() {
           setCustomer(data);
           setForm({
             guestName: formatGuestName(data.firstName, data.lastName),
-            phone: data.phone,
+            phone: formatUzPhone(data.phone),
             notes: data.notes ?? '',
           });
         }
@@ -117,8 +117,12 @@ export function CustomerDetailPage() {
               <Input
                 value={form.phone}
                 onChange={(e) =>
-                  setForm((f) => ({ ...f, phone: e.target.value }))
+                  setForm((f) => ({
+                    ...f,
+                    phone: formatUzPhone(e.target.value, f.phone),
+                  }))
                 }
+                placeholder="+998 90 123 45 67"
               />
             </Field>
             <Field label={t('common.notes')}>

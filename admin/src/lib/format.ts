@@ -232,3 +232,35 @@ export function maskDateInput(raw: string): string {
   );
   return parts.join('/');
 }
+
+/**
+ * Auto-format Uzbek phone numbers while typing or pasting.
+ * Formats 9 national digits into "+998 XX XXX XX XX".
+ * Truncates extra digits to prevent invalid overflow.
+ */
+export function formatUzPhone(raw: string, prev = ''): string {
+  let val = raw;
+  if (prev && val.length === prev.length - 1 && prev.endsWith(' ')) {
+    val = val.slice(0, -1);
+  }
+
+  let digits = val.replace(/\D/g, '');
+  if (digits.startsWith('998')) {
+    digits = digits.slice(3);
+  }
+  digits = digits.slice(0, 9);
+
+  if (!digits) {
+    return val.startsWith('+') ? '+998 ' : '';
+  }
+
+  const parts = [
+    digits.slice(0, 2),
+    digits.slice(2, 5),
+    digits.slice(5, 7),
+    digits.slice(7, 9),
+  ].filter(Boolean);
+
+  return `+998 ${parts.join(' ')}`;
+}
+

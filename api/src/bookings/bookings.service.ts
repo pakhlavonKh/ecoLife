@@ -38,6 +38,7 @@ import {
 import {
   assertValidGuestCounts,
   occupyingBeds,
+  type CategoryPersonPrices,
   type GuestCounts,
 } from '../common/utils/guest-counts';
 import { isPaymentsEnabled } from '../common/utils/env-flag';
@@ -46,7 +47,10 @@ import { generatePublicCode } from '../common/utils/public-code';
 import { PaymentsService } from '../payments/payments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateBookingDto } from './dto/create-booking.dto';
-import { CreateManualBookingDto } from './dto/create-manual-booking.dto';
+import {
+  CreateManualBookingDto,
+  ManualBookingRoomItemDto,
+} from './dto/create-manual-booking.dto';
 import { ExtendBookingDto } from './dto/extend-booking.dto';
 import { TransferBookingDto } from './dto/transfer-booking.dto';
 import { UpdateBookingDto } from './dto/update-booking.dto';
@@ -612,57 +616,159 @@ export class BookingsService {
       allowPast: true,
     });
 
+    const roomInputs: ManualBookingRoomItemDto[] = [];
+    if (dto.rooms && dto.rooms.length > 0) {
+      roomInputs.push(...dto.rooms);
+    } else if (dto.roomId) {
+      roomInputs.push({
+        roomId: dto.roomId,
+        adults: dto.adults ?? 1,
+        children: dto.children ?? 0,
+        infants: dto.infants ?? 0,
+      });
+    } else {
+      throw new BadRequestException('At least one room must be selected');
+    }
+
+    const uniqueRoomIds = new Set(roomInputs.map((r) => r.roomId));
+    if (uniqueRoomIds.size !== roomInputs.length) {
+      throw new BadRequestException(
+        'Duplicate rooms cannot be selected in the same booking',
+      );
+    }
+
+    const totalAdultsAcrossRooms = roomInputs.reduce(
+      (sum, r) => sum + (r.adults ?? 0),
+      0,
+    );
+    if (totalAdultsAcrossRooms < 1) {
+      throw new BadRequestException('Booking must have at least 1 adult guest');
+    }
+
     try {
       const booking = await this.prisma.$transaction(
         async (tx) => {
-          const locked = await tx.$queryRaw<{ id: string }[]>`
-            SELECT id FROM rooms WHERE id = ${dto.roomId}::uuid FOR UPDATE
-          `;
-          if (locked.length === 0) {
-            throw new NotFoundException('Room not found');
+          const roomIds = roomInputs.map((r) => r.roomId);
+          for (const rid of roomIds) {
+            const locked = await tx.$queryRaw<{ id: string }[]>`
+              SELECT id FROM rooms WHERE id = ${rid}::uuid FOR UPDATE
+            `;
+            if (locked.length === 0) {
+              throw new NotFoundException(`Room not found (${rid})`);
+            }
           }
 
-          const room = await tx.room.findUnique({
-            where: { id: dto.roomId },
+          const dbRooms = await tx.room.findMany({
+            where: { id: { in: roomIds } },
             include: { category: true, cottage: true },
           });
-          if (!room || !room.isActive || !room.cottage.isActive) {
-            throw new BadRequestException('Room is not available for booking');
+          if (dbRooms.length !== roomIds.length) {
+            throw new NotFoundException('One or more selected rooms not found');
           }
-          if (!room.category.isActive) {
-            throw new BadRequestException('Category is not available');
-          }
-          const counts = guestCountsFromDto(dto);
-          const beds = occupyingBeds(counts);
 
-          if (room.capacity + 2 < beds) {
-            throw new BadRequestException(
-              `Room capacity (${room.capacity}) plus 2 extra allowed guests is less than occupying guests (${beds}; infants excluded)`,
+          const roomItems: Array<{
+            room: (typeof dbRooms)[number];
+            counts: GuestCounts;
+            beds: number;
+            prices: CategoryPersonPrices;
+            roomTotal: Decimal;
+            roomDeposit: Decimal;
+            priceBreakdown: ReturnType<typeof formatPriceBreakdownParts>;
+          }> = [];
+
+          let totalAmount = new Decimal(0);
+          let depositAmount = new Decimal(0);
+          let totalAdults = 0;
+          let totalChildren = 0;
+          let totalInfants = 0;
+          let totalBeds = 0;
+
+          for (const item of roomInputs) {
+            const room = dbRooms.find((r) => r.id === item.roomId);
+            if (!room || !room.isActive || !room.cottage.isActive) {
+              throw new BadRequestException(
+                `Room ${room?.number ?? item.roomId} is not available for booking`,
+              );
+            }
+            if (!room.category.isActive) {
+              throw new BadRequestException(
+                `Category for room ${room.number} is not available`,
+              );
+            }
+
+            const counts: GuestCounts = {
+              adults: item.adults ?? 0,
+              children: item.children ?? 0,
+              infants: item.infants ?? 0,
+            };
+            const beds = occupyingBeds(counts);
+
+            if (room.capacity + 2 < beds) {
+              throw new BadRequestException(
+                `Room ${room.number} capacity (${room.capacity}) plus 2 extra allowed guests is less than occupying guests (${beds}; infants excluded)`,
+              );
+            }
+
+            await this.availability.assertRoomAcceptsGuests(
+              room.id,
+              room.capacity,
+              beds,
+              stay.checkIn,
+              stay.checkOut,
+              tx,
+              { maxExtraCapacity: 2 },
             );
+
+            const prices = categoryPrices(room.category);
+            const roomTotal = calcTotalAmount(stay.nights, counts, prices);
+            const roomDeposit = calcDepositAmount(
+              roomTotal,
+              room.category.depositPercent,
+            );
+            const priceBreakdown = formatPriceBreakdownParts(
+              counts,
+              prices,
+              stay.nights,
+            );
+
+            totalAdults += counts.adults;
+            totalChildren += counts.children;
+            totalInfants += counts.infants;
+            totalBeds += beds;
+            totalAmount = totalAmount.add(roomTotal);
+            depositAmount = depositAmount.add(roomDeposit);
+
+            roomItems.push({
+              room,
+              counts,
+              beds,
+              prices,
+              roomTotal,
+              roomDeposit,
+              priceBreakdown,
+            });
           }
 
-          const prices = categoryPrices(room.category);
-
-          await this.availability.assertRoomAcceptsGuests(
-            room.id,
-            room.capacity,
-            beds,
-            stay.checkIn,
-            stay.checkOut,
-            tx,
-            { maxExtraCapacity: 2 },
-          );
-
-          const totalAmount = calcTotalAmount(stay.nights, counts, prices);
-          const depositAmount = calcDepositAmount(
-            totalAmount,
-            room.category.depositPercent,
-          );
-          const priceBreakdown = formatPriceBreakdownParts(
-            counts,
-            prices,
-            stay.nights,
-          );
+          const overallPriceBreakdown =
+            roomItems.length === 1
+              ? roomItems[0].priceBreakdown
+              : {
+                  nightlySubtotal: decimalToString(
+                    totalAmount.div(Math.max(1, stay.nights)),
+                  ),
+                  total: decimalToString(totalAmount),
+                  adults: totalAdults,
+                  children: totalChildren,
+                  infants: totalInfants,
+                  nights: stay.nights,
+                  rooms: roomItems.map((ri) => ({
+                    roomId: ri.room.id,
+                    roomNumber: ri.room.number,
+                    cottageName: ri.room.cottage.name,
+                    categoryCode: ri.room.category.code,
+                    ...ri.priceBreakdown,
+                  })),
+                };
 
           let customer = await tx.customer.findFirst({ where: { phone } });
           if (customer) {
@@ -695,10 +801,10 @@ export class BookingsService {
                   customerId: customer.id,
                   checkIn: stay.checkIn,
                   checkOut: stay.checkOut,
-                  bedsTotal: beds,
-                  adults: counts.adults,
-                  children: counts.children,
-                  infants: counts.infants,
+                  bedsTotal: totalBeds,
+                  adults: totalAdults,
+                  children: totalChildren,
+                  infants: totalInfants,
                   priceOriginal: totalAmount,
                   totalAmount,
                   depositAmount,
@@ -710,14 +816,18 @@ export class BookingsService {
                   notes: dto.notes?.trim() || null,
                   expiresAt: null,
                   createdById: actor.id,
+                  priceBreakdown:
+                    overallPriceBreakdown as unknown as Prisma.InputJsonValue,
                   bookingRooms: {
-                    create: {
-                      roomId: room.id,
-                      bedsBooked: beds,
+                    create: roomItems.map((ri, index) => ({
+                      roomId: ri.room.id,
+                      bedsBooked: ri.beds,
                       checkIn: stay.checkIn,
                       checkOut: stay.checkOut,
                       isActive: true,
-                    },
+                      segmentIndex: index,
+                      amount: ri.roomTotal,
+                    })),
                   },
                 },
               });
@@ -755,18 +865,22 @@ export class BookingsService {
               diff: {
                 after: {
                   publicCode: created.publicCode,
-                  roomId: room.id,
-                  roomNumber: room.number,
+                  rooms: roomItems.map((ri) => ({
+                    roomId: ri.room.id,
+                    roomNumber: ri.room.number,
+                    bedsBooked: ri.beds,
+                    amount: decimalToString(ri.roomTotal),
+                  })),
                   checkIn: stay.checkInStr,
                   checkOut: stay.checkOutStr,
-                  adults: counts.adults,
-                  children: counts.children,
-                  infants: counts.infants,
-                  bedsTotal: beds,
+                  adults: totalAdults,
+                  children: totalChildren,
+                  infants: totalInfants,
+                  bedsTotal: totalBeds,
                   status: created.status,
                   totalAmount: decimalToString(totalAmount),
                   source: BookingSource.manual,
-                  priceBreakdown,
+                  priceBreakdown: overallPriceBreakdown,
                 },
               },
             },

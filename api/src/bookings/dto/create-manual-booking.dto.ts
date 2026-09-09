@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  IsArray,
   IsInt,
   IsOptional,
   IsString,
@@ -10,7 +11,37 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateNested,
 } from 'class-validator';
+
+export class ManualBookingRoomItemDto {
+  @ApiProperty({ description: 'Physical room UUID' })
+  @IsUUID()
+  roomId!: string;
+
+  @ApiProperty({ minimum: 0, default: 1 })
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(50)
+  adults!: number;
+
+  @ApiPropertyOptional({ minimum: 0, default: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(50)
+  children?: number;
+
+  @ApiPropertyOptional({ minimum: 0, default: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(50)
+  infants?: number;
+}
 
 export class CreateManualBookingDto {
   @ApiProperty({ example: 'Ali' })
@@ -33,9 +64,20 @@ export class CreateManualBookingDto {
   @MaxLength(20)
   phone!: string;
 
-  @ApiProperty({ description: 'Physical room UUID' })
+  @ApiPropertyOptional({ description: 'Physical room UUID (when single room)' })
+  @IsOptional()
   @IsUUID()
-  roomId!: string;
+  roomId?: string;
+
+  @ApiPropertyOptional({
+    type: () => [ManualBookingRoomItemDto],
+    description: 'Rooms and guest distribution for multi-room bookings',
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ManualBookingRoomItemDto)
+  rooms?: ManualBookingRoomItemDto[];
 
   @ApiProperty({ example: '2026-08-01' })
   @IsString()
@@ -69,12 +111,13 @@ export class CreateManualBookingDto {
   })
   checkOutTime?: string;
 
-  @ApiProperty({ minimum: 1 })
+  @ApiPropertyOptional({ minimum: 1 })
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
-  @Min(1)
+  @Min(0)
   @Max(50)
-  adults!: number;
+  adults?: number;
 
   @ApiPropertyOptional({ minimum: 0, default: 0 })
   @IsOptional()

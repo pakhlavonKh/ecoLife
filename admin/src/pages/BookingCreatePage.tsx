@@ -24,18 +24,102 @@ import {
   DEFAULT_CHECK_IN_TIME,
   DEFAULT_CHECK_OUT_TIME,
   formatMoney,
+  formatUzPhone,
   nightsBetween,
   occupyingBeds,
   todayIso,
 } from '../lib/format';
 import { splitGuestName } from '../lib/guest-name';
 
+interface RoomGuestDivision {
+  adults: number;
+  children: number;
+  infants: number;
+  beds: number;
+  room?: AvailableRoom;
+  exceeds: boolean;
+}
+
+function divideGuestsAcrossRooms(
+  adults: number,
+  children: number,
+  infants: number,
+  selectedRooms: (AvailableRoom | undefined)[],
+): RoomGuestDivision[] {
+  if (selectedRooms.length === 0) return [];
+  if (selectedRooms.length === 1) {
+    const room = selectedRooms[0];
+    const beds = occupyingBeds(adults, children);
+    const maxAllowed = room ? room.capacity + 2 : 0;
+    return [
+      {
+        adults,
+        children,
+        infants,
+        beds,
+        room,
+        exceeds: room ? beds > maxAllowed : false,
+      },
+    ];
+  }
+
+  let remAdults = adults;
+  let remChildren = children;
+  let remInfants = infants;
+
+  return selectedRooms.map((room, idx) => {
+    const isLast = idx === selectedRooms.length - 1;
+    if (isLast) {
+      const roomAdults = remAdults;
+      const roomChildren = remChildren;
+      const roomInfants = remInfants;
+      const beds = occupyingBeds(roomAdults, roomChildren);
+      const maxAllowed = room ? room.capacity + 2 : 0;
+      return {
+        adults: roomAdults,
+        children: roomChildren,
+        infants: roomInfants,
+        beds,
+        room,
+        exceeds: room ? beds > maxAllowed : false,
+      };
+    }
+
+    const cap = room ? room.capacity : 0;
+    const allocAdults = Math.min(remAdults, cap);
+    remAdults -= allocAdults;
+
+    const bedsLeft = Math.max(0, cap - allocAdults);
+    const allocChildren = Math.min(remChildren, bedsLeft);
+    remChildren -= allocChildren;
+
+    const allocInfants = Math.min(
+      remInfants,
+      Math.ceil(infants / selectedRooms.length),
+    );
+    remInfants -= allocInfants;
+
+    const beds = occupyingBeds(allocAdults, allocChildren);
+    const maxAllowed = room ? room.capacity + 2 : 0;
+
+    return {
+      adults: allocAdults,
+      children: allocChildren,
+      infants: allocInfants,
+      beds,
+      room,
+      exceeds: room ? beds > maxAllowed : false,
+    };
+  });
+}
+
 export function BookingCreatePage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
+
   const [form, setForm] = useState({
     guestName: '',
-    phone: '+998',
+    phone: '+998 ',
     checkIn: todayIso(),
     checkOut: addDaysIso(2),
     checkInTime: DEFAULT_CHECK_IN_TIME,
@@ -43,9 +127,10 @@ export function BookingCreatePage() {
     adults: 2,
     children: 0,
     infants: 0,
-    roomId: '',
     notes: '',
   });
+
+  const [roomIds, setRoomIds] = useState<string[]>(['']);
   const [rooms, setRooms] = useState<AvailableRoom[]>([]);
   const [depositByCategory, setDepositByCategory] = useState<
     Record<string, number>
@@ -74,25 +159,35 @@ export function BookingCreatePage() {
         }
         const list = data.categories
           .flatMap((c) => c.availableRooms ?? [])
-          .filter((r) => (r.remainingBeds ?? 0) + 2 >= bedsNeeded)
+          .filter((r) => (r.remainingBeds ?? 0) > 0)
           .sort((a, b) => {
             if (a.capacity !== b.capacity) return a.capacity - b.capacity;
             return a.number.localeCompare(b.number, undefined, {
               numeric: true,
             });
           });
+
         if (!cancelled) {
           setDepositByCategory(deposits);
           setRooms(list);
           if (typeof data.cleaningBufferMinutes === 'number') {
             setBufferMinutes(data.cleaningBufferMinutes);
           }
-          setForm((f) => ({
-            ...f,
-            roomId: list.some((r) => r.id === f.roomId)
-              ? f.roomId
-              : list[0]?.id ?? '',
-          }));
+
+          setRoomIds((prev) => {
+            const used = new Set<string>();
+            const next = prev.map((rid) => {
+              if (!rid || !list.some((r) => r.id === rid) || used.has(rid)) {
+                const free = list.find((r) => !used.has(r.id));
+                const chosen = free ? free.id : '';
+                if (chosen) used.add(chosen);
+                return chosen;
+              }
+              used.add(rid);
+              return rid;
+            });
+            return next.length > 0 ? next : [list[0]?.id ?? ''];
+          });
           setError('');
         }
       } catch (err) {
@@ -110,10 +205,8 @@ export function BookingCreatePage() {
     form.checkOut,
     form.checkInTime,
     form.checkOutTime,
-    bedsNeeded,
   ]);
 
-  const selected = rooms.find((r) => r.id === form.roomId);
   const nights = nightsBetween(form.checkIn, form.checkOut);
   const bufferUntil = cleaningBlockedUntil(
     form.checkOut,
@@ -121,36 +214,119 @@ export function BookingCreatePage() {
     bufferMinutes,
   );
 
-  const pricePreview = useMemo(() => {
-    if (!selected || nights < 1 || form.adults < 1) return null;
-    const prices = {
-      priceAdult: selected.priceAdult ?? selected.pricePerNight,
-      priceChild: selected.priceChild ?? '0',
-      priceInfant: selected.priceInfant ?? '0',
-    };
-    const counts = {
-      adults: form.adults,
-      children: form.children,
-      infants: form.infants,
-    };
-    const total = calcAgeTotal(prices, counts, nights);
-    const depositPercent =
-      depositByCategory[selected.categoryCode] ?? 0;
-    const deposit = calcDeposit(total, depositPercent);
+  const selectedRooms = useMemo(() => {
+    return roomIds.map((id) => rooms.find((r) => r.id === id));
+  }, [roomIds, rooms]);
+
+  const divisions = useMemo(() => {
+    return divideGuestsAcrossRooms(
+      form.adults,
+      form.children,
+      form.infants,
+      selectedRooms,
+    );
+  }, [form.adults, form.children, form.infants, selectedRooms]);
+
+  function onAddRoom() {
+    const used = new Set(roomIds.filter(Boolean));
+    const free = rooms.find((r) => !used.has(r.id));
+    setRoomIds((prev) => [...prev, free?.id ?? '']);
+  }
+
+  function onRemoveRoom(index: number) {
+    setRoomIds((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  function onUpdateRoomId(index: number, newId: string) {
+    setRoomIds((prev) => {
+      const next = [...prev];
+      next[index] = newId;
+      return next;
+    });
+  }
+
+  const priceCalculation = useMemo(() => {
+    if (nights < 1 || form.adults < 1 || divisions.length === 0) return null;
+
+    let total = 0;
+    let deposit = 0;
+    const roomBreakdowns: Array<{
+      room: AvailableRoom;
+      division: RoomGuestDivision;
+      roomTotal: number;
+      roomDeposit: number;
+      depositPercent: number;
+      nightly: number;
+    }> = [];
+
+    for (const div of divisions) {
+      if (!div.room) continue;
+      const prices = {
+        priceAdult: div.room.priceAdult ?? div.room.pricePerNight,
+        priceChild: div.room.priceChild ?? '0',
+        priceInfant: div.room.priceInfant ?? '0',
+      };
+      const counts = {
+        adults: div.adults,
+        children: div.children,
+        infants: div.infants,
+      };
+      const roomTotal = calcAgeTotal(prices, counts, nights);
+      const depPercent = depositByCategory[div.room.categoryCode] ?? 0;
+      const roomDeposit = calcDeposit(roomTotal, depPercent);
+
+      total += roomTotal;
+      deposit += roomDeposit;
+
+      roomBreakdowns.push({
+        room: div.room,
+        division: div,
+        roomTotal,
+        roomDeposit,
+        depositPercent: depPercent,
+        nightly: roomTotal / Math.max(1, nights),
+      });
+    }
+
+    const firstRoom = divisions[0]?.room;
+    const depositPercent = firstRoom
+      ? depositByCategory[firstRoom.categoryCode] ?? 0
+      : 0;
+
     return {
-      ...prices,
-      ...counts,
-      nights,
-      beds: occupyingBeds(form.adults, form.children),
       total,
-      depositPercent,
       deposit,
+      depositPercent,
       remaining: Math.max(0, total - deposit),
+      roomBreakdowns,
     };
-  }, [selected, nights, form.adults, form.children, form.infants, depositByCategory]);
+  }, [divisions, nights, form.adults, depositByCategory]);
+
+  const totalCapacity = useMemo(() => {
+    return selectedRooms.reduce((sum, r) => sum + (r?.capacity ?? 0), 0);
+  }, [selectedRooms]);
+
+  const totalMaxCapacity = useMemo(() => {
+    return selectedRooms.reduce((sum, r) => sum + (r ? r.capacity + 2 : 0), 0);
+  }, [selectedRooms]);
+
+  const hasExceeded = useMemo(() => {
+    return divisions.some((d) => d.exceeds);
+  }, [divisions]);
+
+  const canSubmit = useMemo(() => {
+    return (
+      !hasExceeded &&
+      form.adults >= 1 &&
+      roomIds.length > 0 &&
+      roomIds.every(Boolean) &&
+      nights >= 1
+    );
+  }, [hasExceeded, form.adults, roomIds, nights]);
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
+    if (!canSubmit) return;
     setBusy(true);
     setError('');
     try {
@@ -159,15 +335,21 @@ export function BookingCreatePage() {
         firstName,
         lastName,
         phone: form.phone.trim(),
-        roomId: form.roomId,
         checkIn: form.checkIn,
         checkOut: form.checkOut,
         checkInTime: form.checkInTime,
         checkOutTime: form.checkOutTime,
+        notes: form.notes.trim() || undefined,
+        rooms: divisions.map((d) => ({
+          roomId: d.room!.id,
+          adults: d.adults,
+          children: d.children,
+          infants: d.infants,
+        })),
+        roomId: divisions[0]?.room?.id,
         adults: form.adults,
         children: form.children,
         infants: form.infants,
-        notes: form.notes.trim() || undefined,
       });
       navigate(`/bookings/${data.id}`);
     } catch (err) {
@@ -176,6 +358,8 @@ export function BookingCreatePage() {
       setBusy(false);
     }
   }
+
+  const primarySelected = selectedRooms[0];
 
   return (
     <div>
@@ -204,8 +388,12 @@ export function BookingCreatePage() {
             <Input
               value={form.phone}
               onChange={(e) =>
-                setForm((f) => ({ ...f, phone: e.target.value }))
+                setForm((f) => ({
+                  ...f,
+                  phone: formatUzPhone(e.target.value, f.phone),
+                }))
               }
+              placeholder="+998 90 123 45 67"
               required
             />
           </Field>
@@ -283,80 +471,192 @@ export function BookingCreatePage() {
               })}
             </p>
           ) : null}
-          <div className="sm:col-span-2">
-            <Field label={t('bookingCreate.freeRoom')}>
-              <Select
-                value={form.roomId}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, roomId: e.target.value }))
-                }
-                required
+
+          {/* Rooms Section */}
+          <div className="sm:col-span-2 space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="text-sm font-medium text-[var(--fg)]">
+                {roomIds.length > 1
+                  ? t('bookingCreate.roomsTitle', { defaultValue: 'Номера' })
+                  : t('bookingCreate.freeRoom')}
+              </label>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={onAddRoom}
+                disabled={rooms.length === 0 || roomIds.length >= rooms.length}
+                className="text-xs py-1 px-2.5"
               >
-                <option value="" disabled>
-                  {rooms.length
-                    ? t('bookingCreate.selectRoom')
-                    : t('bookingCreate.noFreeRooms')}
-                </option>
-                {rooms.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {t('bookingCreate.roomOption', {
-                      number: r.number,
-                      cottage: r.cottageName,
-                      remaining: r.remainingBeds,
-                      capacity: r.capacity,
-                      category: r.categoryCode,
-                      price: formatMoney(r.pricePerNight),
-                    })}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            {selected ? (
-              <p className="mt-2 text-sm text-[var(--muted)]">
+                + {t('bookingCreate.addRoom', { defaultValue: 'Добавить номер' })}
+              </Button>
+            </div>
+
+            {roomIds.map((rid, index) => {
+              const div = divisions[index];
+              return (
+                <div
+                  key={index}
+                  className="flex flex-wrap sm:flex-nowrap items-center gap-2"
+                >
+                  <div className="flex-1 min-w-[220px]">
+                    <Select
+                      value={rid}
+                      onChange={(e) => onUpdateRoomId(index, e.target.value)}
+                      required
+                    >
+                      <option value="" disabled>
+                        {rooms.length
+                          ? t('bookingCreate.selectRoom')
+                          : t('bookingCreate.noFreeRooms')}
+                      </option>
+                      {rooms.map((r) => {
+                        const isTakenElsewhere = roomIds.some(
+                          (id, i) => i !== index && id === r.id,
+                        );
+                        return (
+                          <option
+                            key={r.id}
+                            value={r.id}
+                            disabled={isTakenElsewhere}
+                          >
+                            {t('bookingCreate.roomOption', {
+                              number: r.number,
+                              cottage: r.cottageName,
+                              remaining: r.remainingBeds,
+                              capacity: r.capacity,
+                              category: r.categoryCode,
+                              price: formatMoney(r.pricePerNight),
+                            })}{' '}
+                            {isTakenElsewhere
+                              ? t('bookingCreate.alreadySelectedInOther')
+                              : ''}
+                          </option>
+                        );
+                      })}
+                    </Select>
+                  </div>
+
+                  {roomIds.length > 1 && div && (
+                    <div className="text-xs font-medium bg-stone-100 border border-stone-200 text-stone-700 rounded px-2.5 py-2 whitespace-nowrap">
+                      {div.adults} взр., {div.children} дет.
+                      {div.infants > 0 ? `, ${div.infants} мл.` : ''}
+                      {' '}({div.beds}/{div.room?.capacity ?? '?'} мест)
+                    </div>
+                  )}
+
+                  {roomIds.length > 1 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() => onRemoveRoom(index)}
+                      className="text-xs text-red-600 hover:bg-red-50 py-1.5 px-2"
+                      title={t('bookingCreate.removeRoom', {
+                        defaultValue: 'Удалить номер',
+                      })}
+                    >
+                      ✕
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Selected Summary */}
+            {roomIds.length === 1 && primarySelected ? (
+              <p className="mt-1 text-sm text-[var(--muted)]">
                 {t('bookingCreate.selectedSummary', {
-                  number: selected.number,
-                  cottage: selected.cottageName,
-                  remaining: selected.remainingBeds,
-                  capacity: selected.capacity,
-                  price: formatMoney(selected.pricePerNight),
+                  number: primarySelected.number,
+                  cottage: primarySelected.cottageName,
+                  remaining: primarySelected.remainingBeds,
+                  capacity: primarySelected.capacity,
+                  price: formatMoney(primarySelected.pricePerNight),
+                })}
+              </p>
+            ) : null}
+
+            {roomIds.length > 1 ? (
+              <p className="mt-1 text-xs text-[var(--muted)]">
+                {t('bookingCreate.roomsCapacityHint', {
+                  totalCap: totalCapacity,
+                  bedsNeeded,
+                  defaultValue: `Вместимость номеров: ${totalCapacity} мест (нужно ${bedsNeeded})`,
+                })}
+              </p>
+            ) : null}
+
+            {hasExceeded ? (
+              <p className="rounded border border-red-200 bg-red-50 p-2 text-xs text-red-700 font-medium">
+                ⚠️{' '}
+                {t('bookingCreate.exceedsCapacityWarning', {
+                  bedsNeeded,
+                  totalMax: totalMaxCapacity,
+                  defaultValue: `Превышена вместимость выбранных номеров (занято ${bedsNeeded}, максимум ${totalMaxCapacity}). Добавьте ещё номер.`,
                 })}
               </p>
             ) : null}
           </div>
 
-          {pricePreview ? (
+          {/* Price Preview */}
+          {priceCalculation ? (
             <div className="sm:col-span-2 rounded-md border border-stone-200 bg-stone-50 p-3 text-sm">
               <div className="font-medium text-stone-800">
                 {t('bookingCreate.pricePreviewTitle')}
               </div>
-              <div className="mt-1 text-[var(--muted)]">
-                {t('bookingCreate.pricePreviewFormula', {
-                  adults: pricePreview.adults,
-                  priceAdult: formatMoney(pricePreview.priceAdult),
-                  children: pricePreview.children,
-                  priceChild: formatMoney(pricePreview.priceChild),
-                  infants: pricePreview.infants,
-                  priceInfant: formatMoney(pricePreview.priceInfant),
-                  nightly: formatMoney(
-                    pricePreview.total / Math.max(1, pricePreview.nights),
-                  ),
-                  nights: pricePreview.nights,
-                })}
-              </div>
+
+              {priceCalculation.roomBreakdowns.length === 1 ? (
+                <div className="mt-1 text-[var(--muted)]">
+                  {t('bookingCreate.pricePreviewFormula', {
+                    adults: form.adults,
+                    priceAdult: formatMoney(
+                      priceCalculation.roomBreakdowns[0].room.priceAdult ??
+                        priceCalculation.roomBreakdowns[0].room.pricePerNight,
+                    ),
+                    children: form.children,
+                    priceChild: formatMoney(
+                      priceCalculation.roomBreakdowns[0].room.priceChild ?? '0',
+                    ),
+                    infants: form.infants,
+                    priceInfant: formatMoney(
+                      priceCalculation.roomBreakdowns[0].room.priceInfant ?? '0',
+                    ),
+                    nightly: formatMoney(
+                      priceCalculation.total / Math.max(1, nights),
+                    ),
+                    nights,
+                  })}
+                </div>
+              ) : (
+                <div className="mt-1 space-y-1 text-xs text-stone-600">
+                  {priceCalculation.roomBreakdowns.map((rb, idx) => (
+                    <div key={idx} className="flex justify-between">
+                      <span>
+                        № {rb.room.number} ({rb.room.cottageName}):{' '}
+                        {rb.division.adults} взр., {rb.division.children} дет.
+                        {rb.division.infants > 0 ? `, ${rb.division.infants} мл.` : ''}{' '}
+                        ({formatMoney(rb.nightly)}/ночь)
+                      </span>
+                      <span className="font-medium text-stone-800">
+                        {formatMoney(rb.roomTotal)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="mt-2 grid gap-1 sm:grid-cols-3">
                 <div>
                   {t('bookingCreate.priceTotal')}:{' '}
-                  <strong>{formatMoney(pricePreview.total)}</strong>
+                  <strong>{formatMoney(priceCalculation.total)}</strong>
                 </div>
                 <div>
                   {t('bookingCreate.priceDeposit', {
-                    percent: pricePreview.depositPercent,
+                    percent: priceCalculation.depositPercent,
                   })}
-                  : <strong>{formatMoney(pricePreview.deposit)}</strong>
+                  : <strong>{formatMoney(priceCalculation.deposit)}</strong>
                 </div>
                 <div>
                   {t('bookingCreate.priceRemaining')}:{' '}
-                  <strong>{formatMoney(pricePreview.remaining)}</strong>
+                  <strong>{formatMoney(priceCalculation.remaining)}</strong>
                 </div>
               </div>
             </div>
@@ -374,7 +674,10 @@ export function BookingCreatePage() {
           </div>
           <div className="sm:col-span-2 space-y-3">
             <ErrorBox message={error} />
-            <Button type="submit" disabled={busy || !form.roomId}>
+            <Button
+              type="submit"
+              disabled={busy || !canSubmit}
+            >
               {busy ? t('bookingCreate.creating') : t('bookingCreate.create')}
             </Button>
           </div>

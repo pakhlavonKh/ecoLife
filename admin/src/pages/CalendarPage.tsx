@@ -93,7 +93,7 @@ export function CalendarPage() {
   const [selectedCottage, setSelectedCottage] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('');
   const [roomPage, setRoomPage] = useState(0);
-  const [roomsPerPage, setRoomsPerPage] = useState<number>(15);
+  const [roomsPerPage, setRoomsPerPage] = useState<number>(0);
 
   useEffect(() => {
     let cancelled = false;

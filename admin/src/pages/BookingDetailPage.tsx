@@ -42,6 +42,7 @@ import {
   formatDateTime,
   formatMoney,
   formatMoneyInput,
+  formatUzPhone,
   unformatMoneyInput,
   nightsBetween,
   occupyingBeds,
@@ -147,7 +148,7 @@ export function BookingDetailPage() {
         data.customer?.firstName ?? '',
         data.customer?.lastName ?? '',
       ),
-      phone: data.customer?.phone ?? '',
+      phone: formatUzPhone(data.customer?.phone ?? ''),
       checkIn: data.checkIn,
       checkOut: data.checkOut,
       checkInTime,
@@ -696,8 +697,12 @@ export function BookingDetailPage() {
               <Input
                 value={form.phone}
                 onChange={(e) =>
-                  setForm((f) => ({ ...f, phone: e.target.value }))
+                  setForm((f) => ({
+                    ...f,
+                    phone: formatUzPhone(e.target.value, f.phone),
+                  }))
                 }
+                placeholder="+998 90 123 45 67"
                 required
               />
             </Field>

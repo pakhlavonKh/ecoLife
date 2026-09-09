@@ -152,7 +152,18 @@
     "priceRemaining": "Qoldiq",
     "cleaningBufferHint": "O‘rinlar tozalash tufayli {{until}} gacha band (+{{minutes}} daq chiqishdan keyin)",
     "create": "Bron yaratish",
-    "creating": "Yaratilmoqda…"
+    "creating": "Yaratilmoqda…",
+    "addRoom": "Yana xona qo‘shish",
+    "removeRoom": "Xonani o‘chirish",
+    "roomsSectionTitle": "Xonalar va mehmonlarni joylashtirish",
+    "roomsSectionSubtitle": "Agar mehmonlar soni xona sig‘imidan oshsa, bitta ism ostida qo‘shimcha xonalar qo‘shing",
+    "roomCardTitle": "{{index}}-xona",
+    "roomCapacityStatus": "Sig‘imi: {{capacity}} o‘rin (+2 bilan {{max}} gacha). Band qilingan: {{occupied}} o‘rin.",
+    "roomExceedsCapacity": "Xona sig‘imidan oshib ketdi (+2 qo‘shimcha bilan ko‘pi bilan {{max}} o‘rin). Boshqa mehmonlar uchun yana xona qo‘shing.",
+    "alreadySelectedInOther": "(tanlangan)",
+    "noAvailableRooms": "Tanlangan sanalarda bo‘sh xonalar yo‘q",
+    "totalGuestsSummary": "Jami mehmonlar: {{adults}} katta, {{children}} bola, {{infants}} chaqaloq ({{roomsCount}} xonada {{beds}} o‘rin)",
+    "roomPriceFormula": "{{number}}: {{adults}} katta × {{priceAdult}} + {{children}} bola × {{priceChild}} + {{infants}} chaqaloq × {{priceInfant}} = {{nightly}} × {{nights}} kecha = {{total}}"
   },
   "bookingDetail": {
     "fallbackTitle": "Bron",
