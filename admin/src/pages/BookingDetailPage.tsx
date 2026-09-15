@@ -109,6 +109,7 @@ export function BookingDetailPage() {
     to: string;
   } | null>(null);
   const [transferOpen, setTransferOpen] = useState(false);
+  const [transferBookingRoomId, setTransferBookingRoomId] = useState('');
   const [extendOpen, setExtendOpen] = useState(false);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
 
@@ -633,31 +634,51 @@ export function BookingDetailPage() {
               return (
                 <div
                   key={seg.bookingRoomId}
-                  className="rounded-md border border-stone-200 bg-stone-50 px-3 py-2 text-sm"
+                  className="flex flex-col justify-between rounded-md border border-stone-200 bg-stone-50 px-3 py-2 text-sm"
                 >
-                  <div className="font-medium">
-                    {t('bookingDetail.segmentHeading', {
-                      letter,
-                      room: seg.number,
-                      category: seg.categoryCode,
-                    })}
+                  <div>
+                    <div className="font-medium">
+                      {t('bookingDetail.segmentHeading', {
+                        letter,
+                        room: seg.number,
+                        category: seg.categoryCode,
+                      })}
+                    </div>
+                    <div className="mt-1 text-[var(--muted)]">
+                      {t('bookingDetail.segmentDates', {
+                        checkIn: `${formatDate(seg.checkIn ?? booking!.checkIn)} ${seg.checkInTime || booking!.checkInTime}`,
+                        checkOut: `${formatDate(seg.checkOut ?? booking!.checkOut)} ${seg.checkOutTime || booking!.checkOutTime}`,
+                        nights,
+                      })}
+                    </div>
+                    <div className="mt-1">
+                      {t('bookingDetail.segmentAmount', {
+                        amount: formatMoney(seg.amount),
+                        cottage: seg.cottageName,
+                      })}
+                    </div>
+                    {seg.skipCleaningBuffer ? (
+                      <div className="mt-1 text-xs text-amber-800">
+                        {t('bookingDetail.segmentTransferExit')}
+                      </div>
+                    ) : null}
                   </div>
-                  <div className="mt-1 text-[var(--muted)]">
-                    {t('bookingDetail.segmentDates', {
-                      checkIn: `${formatDate(seg.checkIn ?? booking!.checkIn)} ${seg.checkInTime || booking!.checkInTime}`,
-                      checkOut: `${formatDate(seg.checkOut ?? booking!.checkOut)} ${seg.checkOutTime || booking!.checkOutTime}`,
-                      nights,
-                    })}
-                  </div>
-                  <div className="mt-1">
-                    {t('bookingDetail.segmentAmount', {
-                      amount: formatMoney(seg.amount),
-                      cottage: seg.cottageName,
-                    })}
-                  </div>
-                  {seg.skipCleaningBuffer ? (
-                    <div className="mt-1 text-xs text-amber-800">
-                      {t('bookingDetail.segmentTransferExit')}
+                  {canTransferExtend ? (
+                    <div className="mt-3 flex justify-end border-t border-stone-200/80 pt-2">
+                      <Button
+                        type="button"
+                        className="px-2.5 py-1 text-xs"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => {
+                          setTransferBookingRoomId(
+                            seg.bookingRoomId || (seg as any).id,
+                          );
+                          setTransferOpen(true);
+                        }}
+                      >
+                        {t('bookingDetail.transferAction')}
+                      </Button>
                     </div>
                   ) : null}
                 </div>
@@ -938,7 +959,10 @@ export function BookingDetailPage() {
                   <Button
                     variant="secondary"
                     disabled={busy}
-                    onClick={() => setTransferOpen(true)}
+                    onClick={() => {
+                      setTransferBookingRoomId('');
+                      setTransferOpen(true);
+                    }}
                   >
                     {t('bookingDetail.transferAction')}
                   </Button>
@@ -1105,7 +1129,11 @@ export function BookingDetailPage() {
           <TransferBookingModal
             booking={booking}
             open={transferOpen}
-            onClose={() => setTransferOpen(false)}
+            initialBookingRoomId={transferBookingRoomId}
+            onClose={() => {
+              setTransferOpen(false);
+              setTransferBookingRoomId('');
+            }}
             onDone={(msg) => {
               setMessage(msg);
               void load();

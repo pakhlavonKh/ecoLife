@@ -964,22 +964,6 @@ export class BookingsService {
           if (!currentRoom) {
             throw new BadRequestException('Booking has no rooms');
           }
-          if (activeSegments.length > 1) {
-            const inventoryTouched =
-              dto.roomId !== undefined ||
-              dto.checkIn !== undefined ||
-              dto.checkOut !== undefined ||
-              dto.checkInTime !== undefined ||
-              dto.checkOutTime !== undefined ||
-              dto.adults !== undefined ||
-              dto.children !== undefined ||
-              dto.infants !== undefined;
-            if (inventoryTouched) {
-              throw new UnprocessableEntityException(
-                'Multi-segment booking: use transfer/extend instead of direct room/date edit',
-              );
-            }
-          }
 
           const before = {
             firstName: booking.customer.firstName,
@@ -1057,17 +1041,23 @@ export class BookingsService {
           }
 
           const stayOrRoomChanged =
-            roomId !== currentRoom.roomId ||
-            stay.checkInStr !== before.checkIn ||
-            stay.checkOutStr !== before.checkOut ||
-            stay.checkInTime !== before.checkInTime ||
-            stay.checkOutTime !== before.checkOutTime;
+            (dto.roomId !== undefined && dto.roomId !== currentRoom.roomId) ||
+            (dto.checkIn !== undefined && stay.checkInStr !== before.checkIn) ||
+            (dto.checkOut !== undefined && stay.checkOutStr !== before.checkOut) ||
+            (dto.checkInTime !== undefined && stay.checkInTime !== before.checkInTime) ||
+            (dto.checkOutTime !== undefined && stay.checkOutTime !== before.checkOutTime);
           const guestsChanged =
-            counts.adults !== booking.adults ||
-            counts.children !== booking.children ||
-            counts.infants !== booking.infants ||
+            (dto.adults !== undefined && counts.adults !== booking.adults) ||
+            (dto.children !== undefined && counts.children !== booking.children) ||
+            (dto.infants !== undefined && counts.infants !== booking.infants) ||
             beds !== currentRoom.bedsBooked;
           const inventoryChanged = stayOrRoomChanged || guestsChanged;
+
+          if (activeSegments.length > 1 && inventoryChanged) {
+            throw new UnprocessableEntityException(
+              'Multi-segment / multi-room booking: use transfer/extend instead of direct room/date edit',
+            );
+          }
 
           if (
             inventoryChanged &&
@@ -1542,11 +1532,20 @@ export class BookingsService {
             );
           }
 
-          const covering = activeSegments.find(
-            (br) =>
-              br.checkIn.getTime() <= transferAt.getTime() &&
-              transferAt.getTime() < br.checkOut.getTime(),
-          );
+          let covering: (typeof activeSegments)[number] | undefined;
+          if (dto.bookingRoomId) {
+            covering = activeSegments.find((br) => br.id === dto.bookingRoomId);
+          }
+          if (!covering) {
+            covering = activeSegments.find(
+              (br) =>
+                br.checkIn.getTime() <= transferAt.getTime() &&
+                transferAt.getTime() < br.checkOut.getTime(),
+            );
+          }
+          if (!covering) {
+            covering = activeSegments[0];
+          }
           if (!covering) {
             throw new BadRequestException(
               'transferAt does not fall inside any active segment',
@@ -1558,12 +1557,42 @@ export class BookingsService {
             );
           }
 
+          const isSingleRoom = activeSegments.length === 1;
           const counts: GuestCounts = {
             adults: booking.adults,
             children: booking.children,
             infants: booking.infants,
           };
-          const beds = occupyingBeds(counts);
+
+          const priceBreakdownObj = booking.priceBreakdown as {
+            rooms?: Array<{
+              roomId: string;
+              adults?: number;
+              children?: number;
+              infants?: number;
+            }>;
+          } | null;
+          const breakdownRooms = Array.isArray(priceBreakdownObj?.rooms)
+            ? priceBreakdownObj!.rooms
+            : [];
+          const roomBd = breakdownRooms.find((r) => r.roomId === covering!.roomId);
+
+          const beds =
+            covering.bedsBooked > 0
+              ? covering.bedsBooked
+              : isSingleRoom
+                ? occupyingBeds(counts)
+                : Math.min(covering.room.capacity, booking.bedsTotal);
+
+          const segmentCounts: GuestCounts = roomBd
+            ? {
+                adults: roomBd.adults ?? beds,
+                children: roomBd.children ?? 0,
+                infants: roomBd.infants ?? 0,
+              }
+            : isSingleRoom
+              ? counts
+              : { adults: beds, children: 0, infants: 0 };
 
           // Lock both rooms in stable UUID order to avoid deadlocks with create.
           const lockIds = [covering.roomId, dto.roomId].sort();
@@ -1586,6 +1615,15 @@ export class BookingsService {
           }
           if (!newRoom.category.isActive) {
             throw new BadRequestException('Target category is not available');
+          }
+
+          const otherActiveSegmentInTarget = activeSegments.find(
+            (br) => br.id !== covering!.id && br.roomId === newRoom.id,
+          );
+          if (otherActiveSegmentInTarget) {
+            throw new BadRequestException(
+              'Target room is already occupied by another room in this booking',
+            );
           }
           if (newRoom.capacity + 2 < beds) {
             throw new BadRequestException(
@@ -1622,8 +1660,6 @@ export class BookingsService {
           if (wholeStayMove) {
             livedNights = 0;
             remainingNights = nightsBetween(covering.checkIn, covering.checkOut);
-            // Recalculate remaining nights from booking-level if this is the
-            // only/full segment covering the whole stay.
             if (
               covering.checkIn.getTime() === booking.checkIn.getTime() &&
               covering.checkOut.getTime() === booking.checkOut.getTime()
@@ -1646,21 +1682,12 @@ export class BookingsService {
           const money = calcTransferMoney({
             livedNights,
             remainingNights,
-            counts,
+            counts: segmentCounts,
             oldPrices,
             newPrices,
             sameCategory,
             surchargeOverride: sameCategory ? null : dto.surchargeAmount,
           });
-
-          // Preserve amounts of earlier segments (index < covering).
-          const earlier = activeSegments.filter(
-            (br) => br.segmentIndex < covering.segmentIndex,
-          );
-          const earlierTotal = earlier.reduce(
-            (sum, br) => sum.add(toDecimal(br.amount ?? 0)),
-            new Decimal(0),
-          );
 
           // Mid-stay: truncate A (skipCleaningBuffer) + insert B.
           // Whole-stay move: replace covering segment in place (no empty A).
@@ -1679,7 +1706,7 @@ export class BookingsService {
           } else {
             // Bump later segments' indexes to make room for the new one.
             const later = activeSegments.filter(
-              (br) => br.segmentIndex > covering.segmentIndex,
+              (br) => br.segmentIndex >= nextIndex,
             );
             for (const br of [...later].sort(
               (a, b) => b.segmentIndex - a.segmentIndex,
@@ -1714,17 +1741,18 @@ export class BookingsService {
             });
           }
 
-          // If covering was not the last segment and we only moved part of it,
-          // later segments keep their rooms; booking.checkOut stays the same.
-          const totalAmount = earlierTotal
-            .add(wholeStayMove ? money.segmentBAmount : money.segmentAAmount)
-            .add(wholeStayMove ? new Decimal(0) : money.segmentBAmount)
-            .toDecimalPlaces(2);
-
-          // For same-class transfer of a bargained booking: keep prior total.
-          const finalTotal = sameCategory
-            ? booking.totalAmount
-            : totalAmount;
+          let finalTotal = booking.totalAmount;
+          if (!sameCategory) {
+            if (dto.surchargeAmount !== undefined) {
+              finalTotal = booking.totalAmount
+                .add(toDecimal(dto.surchargeAmount))
+                .toDecimalPlaces(2);
+            } else {
+              finalTotal = booking.totalAmount
+                .add(money.appliedSurcharge)
+                .toDecimalPlaces(2);
+            }
+          }
           const remainingAmount = calcRemainingAfterTotalChange(
             finalTotal,
             booking.paidAmount,
@@ -1967,12 +1995,18 @@ export class BookingsService {
             );
           }
 
+          const isSingleRoom = activeSegments.length === 1;
           const counts: GuestCounts = {
             adults: booking.adults,
             children: booking.children,
             infants: booking.infants,
           };
-          const beds = occupyingBeds(counts);
+          const beds =
+            last.bedsBooked > 0
+              ? last.bedsBooked
+              : isSingleRoom
+                ? occupyingBeds(counts)
+                : Math.min(last.room.capacity, booking.bedsTotal);
           const prices = categoryPrices(last.room.category);
           const money = calcExtendMoney({
             previousCheckIn: booking.checkIn,

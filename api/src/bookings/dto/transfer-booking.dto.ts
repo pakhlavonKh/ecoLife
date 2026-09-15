@@ -11,6 +11,14 @@ import {
 
 /** Admin transfer / upgrade (TRANSFER.md §1–4). */
 export class TransferBookingDto {
+  @ApiPropertyOptional({
+    description:
+      'Specific booking room UUID to transfer (for multi-room/multi-segment bookings). Defaults to matching segment by transferDate/time.',
+  })
+  @IsOptional()
+  @IsUUID()
+  bookingRoomId?: string;
+
   @ApiProperty({ description: 'Target physical room UUID' })
   @IsUUID()
   roomId!: string;

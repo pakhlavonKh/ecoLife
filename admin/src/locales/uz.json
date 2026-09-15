@@ -221,6 +221,7 @@
     },
     "multiSegmentRoomHint": "Bir nechta segment — xonani «Ko‘chirish / upgrade» yoki «Uzaytirish» orqali o‘zgartiring.",
     "transferTitle": "Ko‘chirish / upgrade",
+    "transferSelectRoomLabel": "Ko‘chirish uchun xona / segment",
     "transferCurrentSegment": "Joriy segment {{letter}}: №{{room}} ({{category}}) · {{checkIn}} → {{checkOut}}",
     "transferAtLabel": "Ko‘chish sana va vaqti",
     "transferCategoryLabel": "Kategoriya (filtr)",

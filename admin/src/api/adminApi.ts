@@ -64,6 +64,7 @@ export const bookingsApi = {
   transfer: (
     id: string,
     body: {
+      bookingRoomId?: string;
       roomId: string;
       transferDate: string;
       transferTime?: string;

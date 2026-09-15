@@ -222,6 +222,7 @@
     },
     "multiSegmentRoomHint": "Несколько сегментов — смену номера делайте через «Перевести / апгрейд» или «Продлить».",
     "transferTitle": "Перевести / апгрейд",
+    "transferSelectRoomLabel": "Номер / сегмент для перевода",
     "transferCurrentSegment": "Текущий сегмент {{letter}}: №{{room}} ({{category}}) · {{checkIn}} → {{checkOut}}",
     "transferAtLabel": "Дата и время переезда",
     "transferCategoryLabel": "Категория (фильтр)",

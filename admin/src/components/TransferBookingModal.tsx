@@ -25,11 +25,16 @@ function bookingRooms(booking: Booking) {
   return Array.isArray(booking.rooms) ? booking.rooms : [];
 }
 
-function defaultTransferInstant(booking: Booking): { date: string; time: string } {
-  const start = (booking.checkIn || '').slice(0, 10);
-  const end = (booking.checkOut || '').slice(0, 10);
+function defaultTransferInstant(
+  booking: Booking,
+  segCheckIn?: string,
+  segCheckOut?: string,
+  segCheckInTime?: string,
+): { date: string; time: string } {
+  const start = (segCheckIn || booking.checkIn || '').slice(0, 10);
+  const end = (segCheckOut || booking.checkOut || '').slice(0, 10);
   const today = todayIso();
-  const time = booking.checkInTime || '14:00';
+  const time = segCheckInTime || booking.checkInTime || '14:00';
   // In-house guest: split at today so already-lived calendar days keep the old price.
   if (start && end && today > start && today < end) {
     return { date: today, time };
@@ -37,35 +42,61 @@ function defaultTransferInstant(booking: Booking): { date: string; time: string 
   return { date: start || today, time };
 }
 
-function activeCoveringSegment(booking: Booking, transferDate: string, transferTime: string) {
-  const active = [...bookingRooms(booking)]
-    .filter((r) => r.isActive)
-    .sort((a, b) => (a.segmentIndex ?? 0) - (b.segmentIndex ?? 0));
-  if (active.length === 0) return null;
-  const at = `${transferDate}T${transferTime || '00:00'}`;
-  const hit = active.find((r) => {
-    const start = `${(r.checkIn ?? booking.checkIn).slice(0, 10)}T${r.checkInTime || booking.checkInTime || '00:00'}`;
-    const end = `${(r.checkOut ?? booking.checkOut).slice(0, 10)}T${r.checkOutTime || booking.checkOutTime || '00:00'}`;
-    return start <= at && at < end;
-  });
-  return hit ?? active[active.length - 1]!;
-}
-
 type Props = {
   booking: Booking;
   open: boolean;
   onClose: () => void;
   onDone: (message: string) => void;
+  initialBookingRoomId?: string;
 };
 
-export function TransferBookingModal({ booking, open, onClose, onDone }: Props) {
+export function TransferBookingModal({
+  booking,
+  open,
+  onClose,
+  onDone,
+  initialBookingRoomId,
+}: Props) {
   const { t } = useTranslation();
 
-  const [transferDate, setTransferDate] = useState(
-    () => defaultTransferInstant(booking).date,
+  const activeSegments = useMemo(() => {
+    return [...bookingRooms(booking)]
+      .filter((r) => r.isActive)
+      .sort((a, b) => (a.segmentIndex ?? 0) - (b.segmentIndex ?? 0));
+  }, [booking]);
+
+  const bookedRoomIds = useMemo(() => {
+    return new Set(activeSegments.map((s) => s.roomId));
+  }, [activeSegments]);
+
+  const [selectedSegmentId, setSelectedSegmentId] = useState<string>('');
+
+  const covering = useMemo(() => {
+    if (activeSegments.length === 0) return null;
+    if (selectedSegmentId) {
+      const match = activeSegments.find(
+        (r) => (r.bookingRoomId || (r as any).id) === selectedSegmentId,
+      );
+      if (match) return match;
+    }
+    return activeSegments[0]!;
+  }, [activeSegments, selectedSegmentId]);
+
+  const [transferDate, setTransferDate] = useState(() =>
+    defaultTransferInstant(
+      booking,
+      covering?.checkIn,
+      covering?.checkOut,
+      covering?.checkInTime,
+    ).date,
   );
-  const [transferTime, setTransferTime] = useState(
-    () => defaultTransferInstant(booking).time,
+  const [transferTime, setTransferTime] = useState(() =>
+    defaultTransferInstant(
+      booking,
+      covering?.checkIn,
+      covering?.checkOut,
+      covering?.checkInTime,
+    ).time,
   );
   const [categoryCode, setCategoryCode] = useState('');
   const [roomId, setRoomId] = useState('');
@@ -79,7 +110,22 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
 
   useEffect(() => {
     if (!open) return;
-    const at = defaultTransferInstant(booking);
+    const initialId =
+      initialBookingRoomId ||
+      activeSegments[0]?.bookingRoomId ||
+      (activeSegments[0] as any)?.id ||
+      '';
+    setSelectedSegmentId(initialId);
+    const targetSeg =
+      activeSegments.find(
+        (r) => (r.bookingRoomId || (r as any).id) === initialId,
+      ) ?? activeSegments[0];
+    const at = defaultTransferInstant(
+      booking,
+      targetSeg?.checkIn,
+      targetSeg?.checkOut,
+      targetSeg?.checkInTime,
+    );
     setTransferDate(at.date);
     setTransferTime(at.time);
     setCategoryCode('');
@@ -88,16 +134,21 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
     setNote('');
     setError('');
     void inventoryApi.categories().then((res) => setCategories(res.data));
-  }, [open, booking]);
-
-  const covering = useMemo(
-    () => activeCoveringSegment(booking, transferDate, transferTime),
-    [booking, transferDate, transferTime],
-  );
+  }, [open, booking, initialBookingRoomId, activeSegments]);
 
   const segmentEnd = covering?.checkOut ?? booking.checkOut;
-  const segmentEndTime = covering?.checkOutTime || booking.checkOutTime || '12:00';
-  const beds = occupyingBeds(booking.adults, booking.children);
+  const segmentEndTime =
+    covering?.checkOutTime || booking.checkOutTime || '12:00';
+
+  const segmentBeds = useMemo(() => {
+    if (covering?.bedsBooked && covering.bedsBooked > 0) {
+      return covering.bedsBooked;
+    }
+    if (activeSegments.length === 1) {
+      return occupyingBeds(booking.adults, booking.children);
+    }
+    return covering?.capacity ?? 1;
+  }, [covering, activeSegments.length, booking.adults, booking.children]);
 
   useEffect(() => {
     if (!open || !transferDate || !segmentEnd) return;
@@ -116,8 +167,10 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
             list.filter(
               (r) =>
                 r.id !== covering?.roomId &&
-                r.remainingBeds + 2 >= beds &&
-                r.capacity + 2 >= beds,
+                !bookedRoomIds.has(r.id) &&
+                r.remainingBeds > 0 &&
+                r.remainingBeds + 2 >= segmentBeds &&
+                r.capacity + 2 >= segmentBeds,
             ),
           );
         }
@@ -141,7 +194,8 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
     segmentEndTime,
     booking.id,
     covering?.roomId,
-    beds,
+    segmentBeds,
+    bookedRoomIds,
   ]);
 
   const filtered = useMemo(() => {
@@ -168,11 +222,39 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
     return remaining;
   }, [covering, booking, transferDate, livedNights]);
 
-  const counts = {
-    adults: booking.adults,
-    children: booking.children,
-    infants: booking.infants,
-  };
+  const segmentCounts = useMemo(() => {
+    if (activeSegments.length === 1) {
+      return {
+        adults: booking.adults,
+        children: booking.children,
+        infants: booking.infants,
+      };
+    }
+    const pbRooms = (booking.priceBreakdown as any)?.rooms;
+    const match = Array.isArray(pbRooms)
+      ? pbRooms.find((r: any) => r.roomId === covering?.roomId)
+      : null;
+    if (match) {
+      return {
+        adults: match.adults ?? segmentBeds,
+        children: match.children ?? 0,
+        infants: match.infants ?? 0,
+      };
+    }
+    return {
+      adults: segmentBeds,
+      children: 0,
+      infants: 0,
+    };
+  }, [
+    activeSegments.length,
+    booking.adults,
+    booking.children,
+    booking.infants,
+    booking.priceBreakdown,
+    covering?.roomId,
+    segmentBeds,
+  ]);
 
   const moneyPreview = useMemo(() => {
     if (!selected || !oldCat) return null;
@@ -187,9 +269,16 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
       priceInfant: selected.priceInfant ?? '0',
     };
     const sameCategory = selected.categoryCode === covering?.categoryCode;
-    const livedAmount = calcAgeTotal(oldPrices, counts, livedNights);
-    const oldRemaining = calcAgeTotal(oldPrices, counts, remainingNights);
-    const newRemaining = calcAgeTotal(newPrices, counts, remainingNights);
+    const totalSegmentNights = Math.max(1, livedNights + remainingNights);
+    const oldNightly =
+      covering?.amount && Number(covering.amount) > 0
+        ? Number(covering.amount) / totalSegmentNights
+        : calcAgeTotal(oldPrices, segmentCounts, 1);
+    const newNightly = calcAgeTotal(newPrices, segmentCounts, 1);
+
+    const livedAmount = oldNightly * livedNights;
+    const oldRemaining = oldNightly * remainingNights;
+    const newRemaining = newNightly * remainingNights;
     const suggested = sameCategory
       ? 0
       : Math.round((newRemaining - oldRemaining) * 100) / 100;
@@ -199,18 +288,17 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
       oldRemaining,
       newRemaining,
       suggested,
-      oldNightly: calcAgeTotal(oldPrices, counts, 1),
-      newNightly: calcAgeTotal(newPrices, counts, 1),
+      oldNightly,
+      newNightly,
     };
   }, [
     selected,
     oldCat,
     covering?.categoryCode,
+    covering?.amount,
     livedNights,
     remainingNights,
-    counts.adults,
-    counts.children,
-    counts.infants,
+    segmentCounts,
   ]);
 
   useEffect(() => {
@@ -238,6 +326,7 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
     setError('');
     try {
       const { data } = await bookingsApi.transfer(booking.id, {
+        bookingRoomId: covering?.bookingRoomId || (covering as any)?.id,
         roomId,
         transferDate,
         transferTime,
@@ -266,9 +355,9 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4 pt-10">
-      <div className="w-full max-w-lg rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-xl">
-        <div className="flex items-center justify-between border-b border-[var(--line)] px-4 py-3">
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4 pt-8 sm:pt-12">
+      <div className="w-full max-w-2xl rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-2xl">
+        <div className="flex items-center justify-between border-b border-[var(--line)] px-5 py-3.5">
           <h2 className="text-base font-semibold">
             {t('bookingDetail.transferTitle')}
           </h2>
@@ -276,10 +365,59 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
             {t('common.close')}
           </Button>
         </div>
-        <form className="grid gap-3 p-4" onSubmit={onSubmit}>
-          <ErrorBox message={error} />
+        <form className="grid gap-4 p-5 sm:grid-cols-2" onSubmit={onSubmit}>
+          {error ? (
+            <div className="sm:col-span-2">
+              <ErrorBox message={error} />
+            </div>
+          ) : null}
+
+          {activeSegments.length > 1 ? (
+            <div className="sm:col-span-2">
+              <Field
+                label={t('bookingDetail.transferSelectRoomLabel', {
+                  defaultValue: 'Номер / сегмент для перевода',
+                })}
+              >
+                <Select
+                  value={selectedSegmentId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedSegmentId(id);
+                    const seg = activeSegments.find(
+                      (r) => (r.bookingRoomId || (r as any).id) === id,
+                    );
+                    if (seg) {
+                      const at = defaultTransferInstant(
+                        booking,
+                        seg.checkIn,
+                        seg.checkOut,
+                        seg.checkInTime,
+                      );
+                      setTransferDate(at.date);
+                      setTransferTime(at.time);
+                    }
+                    setRoomId('');
+                    setSurcharge('');
+                  }}
+                >
+                  {activeSegments.map((seg, idx) => (
+                    <option
+                      key={seg.bookingRoomId || (seg as any).id}
+                      value={seg.bookingRoomId || (seg as any).id}
+                    >
+                      {segmentLabel(seg.segmentIndex ?? idx)}: №{seg.number} (
+                      {seg.categoryCode}, {seg.bedsBooked || seg.capacity}{' '}
+                      {t('common.bedsShort', { defaultValue: 'мест' })})
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            </div>
+          ) : null}
+
           {covering ? (
-            <p className="text-sm text-[var(--muted)]">
+            <div className="sm:col-span-2 rounded-md bg-stone-100/70 px-3 py-2 text-sm text-[var(--muted)]">
               {t('bookingDetail.transferCurrentSegment', {
                 letter: segmentLabel(covering.segmentIndex ?? 0),
                 room: covering.number,
@@ -287,14 +425,17 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
                 checkIn: `${formatDate(covering.checkIn ?? booking.checkIn)} ${covering.checkInTime || booking.checkInTime}`,
                 checkOut: `${formatDate(covering.checkOut ?? booking.checkOut)} ${covering.checkOutTime || booking.checkOutTime}`,
               })}
-            </p>
+            </div>
           ) : null}
 
           <Field label={t('bookingDetail.transferAtLabel')}>
             <div className="grid grid-cols-[1fr_auto] gap-2">
               <DateField
                 value={transferDate}
-                min={booking.checkIn}
+                min={
+                  (covering?.checkIn ?? booking.checkIn)?.slice(0, 10) ||
+                  undefined
+                }
                 onChange={setTransferDate}
                 required
               />
@@ -323,40 +464,42 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
             </Select>
           </Field>
 
-          <Field label={t('bookingDetail.transferRoomLabel')}>
-            <Select
-              value={roomId}
-              onChange={(e) => {
-                setRoomId(e.target.value);
-                setSurcharge('');
-              }}
-              required
-              disabled={loadingRooms || filtered.length === 0}
-            >
-              <option value="">
-                {loadingRooms
-                  ? t('common.loading')
-                  : filtered.length === 0
-                    ? t('bookingDetail.transferNoRooms')
-                    : t('bookingDetail.transferPickRoom')}
-              </option>
-              {filtered.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {t('bookingDetail.transferRoomOption', {
-                    number: r.number,
-                    cottage: r.cottageName,
-                    remaining: r.remainingBeds,
-                    capacity: r.capacity,
-                    category: r.categoryCode,
-                    price: formatMoney(r.priceAdult ?? r.pricePerNight),
-                  })}
+          <div className="sm:col-span-2">
+            <Field label={t('bookingDetail.transferRoomLabel')}>
+              <Select
+                value={roomId}
+                onChange={(e) => {
+                  setRoomId(e.target.value);
+                  setSurcharge('');
+                }}
+                required
+                disabled={loadingRooms || filtered.length === 0}
+              >
+                <option value="">
+                  {loadingRooms
+                    ? t('common.loading')
+                    : filtered.length === 0
+                      ? t('bookingDetail.transferNoRooms')
+                      : t('bookingDetail.transferPickRoom')}
                 </option>
-              ))}
-            </Select>
-          </Field>
+                {filtered.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {t('bookingDetail.transferRoomOption', {
+                      number: r.number,
+                      cottage: r.cottageName,
+                      remaining: r.remainingBeds,
+                      capacity: r.capacity,
+                      category: r.categoryCode,
+                      price: formatMoney(r.priceAdult ?? r.pricePerNight),
+                    })}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </div>
 
           {moneyPreview && selected ? (
-            <div className="rounded-md border border-emerald-100 bg-emerald-50/70 px-3 py-2 text-sm text-emerald-950">
+            <div className="sm:col-span-2 rounded-md border border-emerald-100 bg-emerald-50/70 p-3 text-sm text-emerald-950">
               <div className="font-medium">
                 {moneyPreview.sameCategory
                   ? t('bookingDetail.transferSameClass')
@@ -376,7 +519,7 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
                 {t('bookingDetail.transferNightsHint')}
               </p>
               {!moneyPreview.sameCategory ? (
-                <div className="mt-2">
+                <div className="mt-2.5 max-w-xs">
                   <Field
                     label={
                       moneyPreview.suggested < 0
@@ -404,17 +547,24 @@ export function TransferBookingModal({ booking, open, onClose, onDone }: Props) 
             </div>
           ) : null}
 
-          <Field label={t('bookingDetail.transferNoteLabel')}>
-            <TextArea
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              rows={2}
-              maxLength={500}
-            />
-          </Field>
+          <div className="sm:col-span-2">
+            <Field label={t('bookingDetail.transferNoteLabel')}>
+              <TextArea
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                rows={2}
+                maxLength={500}
+              />
+            </Field>
+          </div>
 
-          <div className="flex justify-end gap-2 pt-1">
-            <Button type="button" variant="secondary" onClick={onClose} disabled={busy}>
+          <div className="sm:col-span-2 flex justify-end gap-2 pt-2 border-t border-[var(--line)]">
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={onClose}
+              disabled={busy}
+            >
               {t('common.cancel')}
             </Button>
             <Button type="submit" disabled={busy || !roomId}>
