@@ -83,6 +83,20 @@ function liveRemaining(totalStr: string, paidStr: string): number {
   return Math.max(0, total - paid);
 }
 
+function isValidDateRange(
+  inDate?: string,
+  outDate?: string,
+  inTime = '14:00',
+  outTime = '12:00',
+): boolean {
+  if (!inDate || !outDate) return false;
+  if (inDate > outDate) return false;
+  if (inDate === outDate) {
+    return inTime < outTime;
+  }
+  return true;
+}
+
 export function BookingDetailPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -112,6 +126,10 @@ export function BookingDetailPage() {
   const [transferBookingRoomId, setTransferBookingRoomId] = useState('');
   const [extendOpen, setExtendOpen] = useState(false);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [segmentRooms, setSegmentRooms] = useState<Record<string, string>>({});
+  const [segmentCandidates, setSegmentCandidates] = useState<
+    Record<string, AvailableRoom[]>
+  >({});
 
   const [form, setForm] = useState({
     guestName: '',
@@ -128,6 +146,13 @@ export function BookingDetailPage() {
     totalAmount: '',
   });
 
+  const datesValid = isValidDateRange(
+    form.checkIn,
+    form.checkOut,
+    form.checkInTime,
+    form.checkOutTime,
+  );
+
   async function load() {
     const { data } = await bookingsApi.get(id);
     const rooms = Array.isArray(data.rooms) ? data.rooms : [];
@@ -136,6 +161,12 @@ export function BookingDetailPage() {
       .sort((a, b) => (a.segmentIndex ?? 0) - (b.segmentIndex ?? 0));
     const primary = activeRooms[activeRooms.length - 1] ?? rooms[0];
     const roomId = primary?.roomId ?? '';
+    const initialSegmentRooms: Record<string, string> = {};
+    for (const seg of activeRooms) {
+      const sId = seg.bookingRoomId || (seg as any).id;
+      if (sId) initialSegmentRooms[sId] = seg.roomId;
+    }
+    setSegmentRooms(initialSegmentRooms);
     const adults = data.adults ?? primary?.bedsBooked ?? data.bedsTotal;
     const children = data.children ?? 0;
     const infants = data.infants ?? 0;
@@ -237,7 +268,214 @@ export function BookingDetailPage() {
   ]);
 
   useEffect(() => {
-    if (!form.checkIn || !form.checkOut) return;
+    if (activeSegments.length <= 1) return;
+    if (!datesValid) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const uniqueRanges = new Map<
+          string,
+          {
+            checkIn: string;
+            checkOut: string;
+            checkInTime: string;
+            checkOutTime: string;
+          }
+        >();
+        for (const seg of activeSegments) {
+          let sIn = seg.checkIn || form.checkIn;
+          let sOut = seg.checkOut || form.checkOut;
+          let sInTime = seg.checkInTime || form.checkInTime;
+          let sOutTime = seg.checkOutTime || form.checkOutTime;
+
+          if (
+            booking &&
+            (form.checkIn !== booking.checkIn ||
+              form.checkOut !== booking.checkOut ||
+              form.checkInTime !== booking.checkInTime ||
+              form.checkOutTime !== booking.checkOutTime)
+          ) {
+            const coversWholeStay =
+              seg.checkIn === booking.checkIn &&
+              seg.checkOut === booking.checkOut;
+            if (coversWholeStay || activeSegments.length === 1) {
+              sIn = form.checkIn;
+              sOut = form.checkOut;
+              sInTime = form.checkInTime;
+              sOutTime = form.checkOutTime;
+            } else {
+              const d1 = new Date(booking.checkIn).getTime();
+              const d2 = new Date(form.checkIn).getTime();
+              const deltaMs = d2 - d1;
+              if (
+                booking.checkIn &&
+                booking.checkOut &&
+                form.checkIn &&
+                form.checkOut
+              ) {
+                const origNights = Math.round(
+                  (new Date(booking.checkOut).getTime() -
+                    new Date(booking.checkIn).getTime()) /
+                    86400000,
+                );
+                const newNights = Math.round(
+                  (new Date(form.checkOut).getTime() -
+                    new Date(form.checkIn).getTime()) /
+                    86400000,
+                );
+                if (origNights === newNights && seg.checkIn && seg.checkOut) {
+                  const segInDate = new Date(
+                    new Date(seg.checkIn).getTime() + deltaMs,
+                  );
+                  const segOutDate = new Date(
+                    new Date(seg.checkOut).getTime() + deltaMs,
+                  );
+                  sIn = segInDate.toISOString().slice(0, 10);
+                  sOut = segOutDate.toISOString().slice(0, 10);
+                } else {
+                  if (seg.checkIn === booking.checkIn) sIn = form.checkIn;
+                  if (seg.checkOut === booking.checkOut) sOut = form.checkOut;
+                }
+              }
+            }
+          }
+
+          if (!sIn || !sOut || !isValidDateRange(sIn, sOut, sInTime, sOutTime)) {
+            continue;
+          }
+          const key = `${sIn}|${sOut}|${sInTime}|${sOutTime}`;
+          if (!uniqueRanges.has(key)) {
+            uniqueRanges.set(key, {
+              checkIn: sIn,
+              checkOut: sOut,
+              checkInTime: sInTime,
+              checkOutTime: sOutTime,
+            });
+          }
+        }
+
+        const rangeResults = new Map<string, AvailableRoom[]>();
+        await Promise.all(
+          Array.from(uniqueRanges.entries()).map(async ([key, r]) => {
+            try {
+              const { data } = await availabilityApi.admin(
+                r.checkIn,
+                r.checkOut,
+                {
+                  excludeBookingId: id || undefined,
+                  checkInTime: r.checkInTime,
+                  checkOutTime: r.checkOutTime,
+                },
+              );
+              const list = data.categories.flatMap((c) => c.availableRooms ?? []);
+              rangeResults.set(key, list);
+            } catch {
+              rangeResults.set(key, []);
+            }
+          }),
+        );
+
+        if (!cancelled) {
+          const candMap: Record<string, AvailableRoom[]> = {};
+          for (const seg of activeSegments) {
+            const sId = seg.bookingRoomId || (seg as any).id;
+            let sIn = seg.checkIn || form.checkIn;
+            let sOut = seg.checkOut || form.checkOut;
+            let sInTime = seg.checkInTime || form.checkInTime;
+            let sOutTime = seg.checkOutTime || form.checkOutTime;
+
+            if (
+              booking &&
+              (form.checkIn !== booking.checkIn ||
+                form.checkOut !== booking.checkOut ||
+                form.checkInTime !== booking.checkInTime ||
+                form.checkOutTime !== booking.checkOutTime)
+            ) {
+              const coversWholeStay =
+                seg.checkIn === booking.checkIn &&
+                seg.checkOut === booking.checkOut;
+              if (coversWholeStay || activeSegments.length === 1) {
+                sIn = form.checkIn;
+                sOut = form.checkOut;
+                sInTime = form.checkInTime;
+                sOutTime = form.checkOutTime;
+              } else {
+                const d1 = new Date(booking.checkIn).getTime();
+                const d2 = new Date(form.checkIn).getTime();
+                const deltaMs = d2 - d1;
+                if (
+                  booking.checkIn &&
+                  booking.checkOut &&
+                  form.checkIn &&
+                  form.checkOut
+                ) {
+                  const origNights = Math.round(
+                    (new Date(booking.checkOut).getTime() -
+                      new Date(booking.checkIn).getTime()) /
+                      86400000,
+                  );
+                  const newNights = Math.round(
+                    (new Date(form.checkOut).getTime() -
+                      new Date(form.checkIn).getTime()) /
+                      86400000,
+                  );
+                  if (origNights === newNights && seg.checkIn && seg.checkOut) {
+                    const segInDate = new Date(
+                      new Date(seg.checkIn).getTime() + deltaMs,
+                    );
+                    const segOutDate = new Date(
+                      new Date(seg.checkOut).getTime() + deltaMs,
+                    );
+                    sIn = segInDate.toISOString().slice(0, 10);
+                    sOut = segOutDate.toISOString().slice(0, 10);
+                  } else {
+                    if (seg.checkIn === booking.checkIn) sIn = form.checkIn;
+                    if (seg.checkOut === booking.checkOut) sOut = form.checkOut;
+                  }
+                }
+              }
+            }
+
+            const key = `${sIn}|${sOut}|${sInTime}|${sOutTime}`;
+            const baseList = [...(rangeResults.get(key) ?? [])];
+            if (!baseList.some((r) => r.id === seg.roomId)) {
+              baseList.unshift({
+                id: seg.roomId,
+                number: seg.number,
+                capacity: seg.capacity,
+                remainingBeds: seg.capacity,
+                categoryCode: seg.categoryCode,
+                cottageId: seg.cottageId ?? '',
+                cottageName: seg.cottageName,
+                pricePerNight: '0',
+              });
+            }
+            candMap[sId] = baseList;
+          }
+          setSegmentCandidates(candMap);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Failed to load segment availability', err);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeSegments,
+    form.checkIn,
+    form.checkOut,
+    form.checkInTime,
+    form.checkOutTime,
+    datesValid,
+    id,
+    booking,
+  ]);
+
+  useEffect(() => {
+    if (!datesValid) return;
     let cancelled = false;
     (async () => {
       try {
@@ -281,7 +519,7 @@ export function BookingDetailPage() {
           setError('');
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && datesValid) {
           setRooms([]);
           setError(getErrorMessage(err));
         }
@@ -295,8 +533,10 @@ export function BookingDetailPage() {
     form.checkOut,
     form.checkInTime,
     form.checkOutTime,
+    datesValid,
     booking,
     id,
+    activeSegments,
   ]);
 
   const selected = rooms.find((r) => r.id === form.roomId);
@@ -384,12 +624,21 @@ export function BookingDetailPage() {
 
   async function onSave(e: FormEvent) {
     e.preventDefault();
+    if (!datesValid) {
+      setError(
+        t(
+          'bookingDetail.invalidDates',
+          'Дата заезда должна быть строго раньше даты выезда',
+        ),
+      );
+      return;
+    }
     setBusy(true);
     setMessage('');
     setError('');
     try {
       const { firstName, lastName } = splitGuestName(form.guestName);
-      const { data } = await bookingsApi.update(id, {
+      const payload: Record<string, unknown> = {
         firstName,
         lastName,
         phone: form.phone,
@@ -397,15 +646,32 @@ export function BookingDetailPage() {
         checkOut: form.checkOut,
         checkInTime: form.checkInTime,
         checkOutTime: form.checkOutTime,
-        roomId: form.roomId,
         adults: form.adults,
         children: form.children,
         infants: form.infants,
         notes: form.notes,
         totalAmount: unformatMoneyInput(form.totalAmount),
-      });
+      };
+
+      if (multiSegment) {
+        payload.segmentRooms = activeSegments.map((s) => {
+          const sId = s.bookingRoomId || (s as any).id;
+          return {
+            bookingRoomId: sId,
+            roomId: segmentRooms[sId] ?? s.roomId,
+          };
+        });
+      } else {
+        payload.roomId = form.roomId;
+      }
+
+      const { data } = await bookingsApi.update(id, payload);
       setBooking(data);
-      const roomId = data.rooms?.[0]?.roomId ?? form.roomId;
+      const activeRooms = (data.rooms ?? [])
+        .filter((r: any) => r.isActive)
+        .sort((a: any, b: any) => (a.segmentIndex ?? 0) - (b.segmentIndex ?? 0));
+      const primary = activeRooms[activeRooms.length - 1] ?? data.rooms?.[0];
+      const roomId = primary?.roomId ?? form.roomId;
       const adults = data.adults ?? form.adults;
       const children = data.children ?? form.children;
       const infants = data.infants ?? form.infants;
@@ -413,12 +679,19 @@ export function BookingDetailPage() {
       const checkOutTime = data.checkOutTime || form.checkOutTime;
       inventoryBaseline.current = `${adults}|${children}|${infants}|${data.checkIn}|${data.checkOut}|${checkInTime}|${checkOutTime}|${roomId}`;
       setPriceResetNotice(null);
+      const updatedMap: Record<string, string> = {};
+      for (const s of activeRooms) {
+        const sId = s.bookingRoomId || (s as any).id;
+        if (sId) updatedMap[sId] = s.roomId;
+      }
+      setSegmentRooms(updatedMap);
       setForm((f) => ({
         ...f,
         checkIn: data.checkIn,
         checkOut: data.checkOut,
         checkInTime,
         checkOutTime,
+        roomId,
         adults,
         children,
         infants,
@@ -795,6 +1068,14 @@ export function BookingDetailPage() {
                 />
               </div>
             </Field>
+            {!datesValid ? (
+              <p className="sm:col-span-2 -mt-1 text-xs font-medium text-rose-600">
+                {t(
+                  'bookingDetail.invalidDates',
+                  'Дата заезда должна быть строго раньше даты выезда',
+                )}
+              </p>
+            ) : null}
             {bufferUntil && bufferMinutes > 0 ? (
               <p className="sm:col-span-2 -mt-1 text-xs text-[var(--muted)]">
                 {t('bookingDetail.cleaningBufferHint', {
@@ -803,33 +1084,137 @@ export function BookingDetailPage() {
                 })}
               </p>
             ) : null}
-            <Field label={t('common.room')}>
-              <Select
-                value={form.roomId}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, roomId: e.target.value }))
-                }
-                required
-                disabled={multiSegment}
-              >
-                {rooms.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {t('bookingDetail.roomOption', {
-                      number: r.number,
-                      cottage: r.cottageName,
-                      remaining: r.remainingBeds,
-                      capacity: r.capacity,
-                      category: r.categoryCode,
-                    })}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            {multiSegment ? (
-              <p className="sm:col-span-2 -mt-1 text-xs text-amber-800">
-                {t('bookingDetail.multiSegmentRoomHint')}
-              </p>
-            ) : null}
+            {!multiSegment ? (
+              <Field label={t('common.room')}>
+                <Select
+                  value={form.roomId}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, roomId: e.target.value }))
+                  }
+                  required
+                >
+                  {rooms.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {t('bookingDetail.roomOption', {
+                        number: r.number,
+                        cottage: r.cottageName,
+                        remaining: r.remainingBeds,
+                        capacity: r.capacity,
+                        category: r.categoryCode,
+                      })}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            ) : (
+              <div className="sm:col-span-2 space-y-3 rounded-lg border border-stone-200 bg-stone-50/70 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200/80 pb-2.5">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-stone-800">
+                        {t('bookingDetail.roomsTitle', {
+                          defaultValue: 'Номера / Сегменты',
+                        })}
+                      </span>
+                      <span className="rounded-full bg-stone-200 px-2 py-0.5 text-xs font-medium text-stone-700">
+                        {activeSegments.length}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--muted)]">
+                      {t('bookingDetail.changeRoomHint', {
+                        defaultValue: 'Выберите номер для каждого сегмента / комнаты',
+                      })}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid gap-2.5 sm:grid-cols-2 pt-1">
+                  {activeSegments.map((seg, idx) => {
+                    const segId = seg.bookingRoomId || (seg as any).id;
+                    const currentRoomId = segmentRooms[segId] ?? seg.roomId;
+                    const letter = segmentLetter(seg.segmentIndex ?? idx);
+                    const segCandidateRooms =
+                      segmentCandidates[segId] ?? rooms;
+                    const nights = calendarNights(
+                      seg.checkIn ?? booking!.checkIn,
+                      seg.checkOut ?? booking!.checkOut,
+                    );
+                    return (
+                      <div
+                        key={segId}
+                        className="rounded-md border border-stone-200 bg-white p-2.5 shadow-sm space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-stone-800">
+                            Сегмент {letter}: №{seg.number} ({seg.categoryCode})
+                          </span>
+                          <span className="text-[var(--muted)]">
+                            {nights} {t('common.nights', { count: nights })}{' '}
+                            · {seg.bedsBooked} взр.
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[var(--muted)]">
+                          {formatDate(seg.checkIn ?? booking!.checkIn)}{' '}
+                          {seg.checkInTime || booking!.checkInTime} →{' '}
+                          {formatDate(seg.checkOut ?? booking!.checkOut)}{' '}
+                          {seg.checkOutTime || booking!.checkOutTime}
+                        </div>
+                        <Select
+                          value={currentRoomId}
+                          onChange={(e) => {
+                            const newRid = e.target.value;
+                            setSegmentRooms((prev) => ({
+                              ...prev,
+                              [segId]: newRid,
+                            }));
+                          }}
+                          required
+                        >
+                          {segCandidateRooms.map((r) => {
+                            const isTakenInOther = activeSegments.some(
+                              (other) => {
+                                const oId =
+                                  other.bookingRoomId || (other as any).id;
+                                if (oId === segId) return false;
+                                const otherRid =
+                                  segmentRooms[oId] ?? other.roomId;
+                                if (otherRid !== r.id) return false;
+                                const oIn =
+                                  other.checkIn ?? booking!.checkIn;
+                                const oOut =
+                                  other.checkOut ?? booking!.checkOut;
+                                const sIn = seg.checkIn ?? booking!.checkIn;
+                                const sOut =
+                                  seg.checkOut ?? booking!.checkOut;
+                                return oIn < sOut && oOut > sIn;
+                              },
+                            );
+                            return (
+                              <option
+                                key={r.id}
+                                value={r.id}
+                                disabled={isTakenInOther}
+                              >
+                                {t('bookingDetail.roomOption', {
+                                  number: r.number,
+                                  cottage: r.cottageName,
+                                  remaining: r.remainingBeds,
+                                  capacity: r.capacity,
+                                  category: r.categoryCode,
+                                })}
+                                {isTakenInOther
+                                  ? ` ${t('bookingDetail.alreadySelectedInOther', { defaultValue: '(выбран в другом)' })}`
+                                  : ''}
+                              </option>
+                            );
+                          })}
+                        </Select>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {calculated && !multiSegment ? (
               <div className="sm:col-span-2 rounded-md border border-emerald-100 bg-emerald-50/60 px-3 py-2 text-sm text-emerald-900">
@@ -904,7 +1289,7 @@ export function BookingDetailPage() {
               </Field>
             </div>
             <div className="sm:col-span-2">
-              <Button type="submit" disabled={busy}>
+              <Button type="submit" disabled={busy || !datesValid}>
                 {t('bookingDetail.saveChanges')}
               </Button>
             </div>

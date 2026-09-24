@@ -1,6 +1,7 @@
-import { ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  IsArray,
   IsInt,
   IsNumberString,
   IsOptional,
@@ -11,7 +12,18 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateNested,
 } from 'class-validator';
+
+export class UpdateBookingRoomDto {
+  @ApiProperty({ description: 'UUID of the booking_rooms row (segment)' })
+  @IsUUID()
+  bookingRoomId!: string;
+
+  @ApiProperty({ description: 'New room UUID for this segment' })
+  @IsUUID()
+  roomId!: string;
+}
 
 export class UpdateBookingDto {
   @ApiPropertyOptional()
@@ -38,6 +50,24 @@ export class UpdateBookingDto {
   @IsOptional()
   @IsUUID()
   roomId?: string;
+
+  @ApiPropertyOptional({
+    description: 'Update specific booking rooms/segments by bookingRoomId',
+    type: () => [UpdateBookingRoomDto],
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => UpdateBookingRoomDto)
+  segmentRooms?: UpdateBookingRoomDto[];
+
+  @ApiPropertyOptional({
+    description:
+      'Consolidate multi-segment booking into a single room for the entire stay',
+  })
+  @IsOptional()
+  @IsUUID()
+  consolidateRoomId?: string;
 
   @ApiPropertyOptional({ example: '2026-08-01' })
   @IsOptional()
