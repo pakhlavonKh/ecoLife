@@ -52,6 +52,8 @@ import { UsersModule } from './users/users.module';
         autoLogging: {
           ignore: (req) => req.url === '/api/v1/health',
         },
+        // Whoever reads the log must not be able to sign in with a token from it.
+        redact: ['req.headers.authorization', 'req.headers.cookie'],
       },
     }),
     PrismaModule,

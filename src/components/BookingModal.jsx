@@ -12,11 +12,13 @@ import TimeField from './TimeField';
 import PaymeCardModal from './PaymeCardModal';
 
 import {
+  bestFitRoom,
   billedNights,
   calcPreview,
   DEFAULT_CHECK_IN_TIME,
   DEFAULT_CHECK_OUT_TIME,
   DEFAULT_DEPOSIT,
+  formatDateWords,
   formatMoney,
   formatPhoneMask,
   isValidStay,
@@ -123,10 +125,11 @@ function BookingModal({
     };
   }, []);
 
-  const applyAvailableFrom = (hint) => {
-    if (!hint?.date || !hint?.time) return;
-    setCheckIn(hint.date);
-    setCheckInTime(hint.time);
+  /** A room that gets free later: the guest arrives then and gets this very room. */
+  const takeLaterRoom = ({ id, availableFrom }) => {
+    setCheckIn(availableFrom.date);
+    setCheckInTime(availableFrom.time);
+    setRoomId(id);
   };
 
   /** @param {string} [conflict] why the chosen room was refused; the guest then picks another one */
@@ -169,7 +172,7 @@ function BookingModal({
       setAlternatives(alts);
       if (conflict) return;
       setRoomId((prev) =>
-        list.some((r) => r.id === prev) ? prev : list[0]?.id || '',
+        list.some((r) => r.id === prev) ? prev : bestFitRoom(list)?.id || '',
       );
       if (list.length === 0) {
         setError(
@@ -301,18 +304,8 @@ function BookingModal({
 
   const formatFromHint = (hint) => {
     if (!hint) return '';
-    const dateLabel = (() => {
-      try {
-        return new Date(`${hint.date}T12:00:00`).toLocaleDateString(locale, {
-          day: 'numeric',
-          month: 'short',
-        });
-      } catch {
-        return hint.date;
-      }
-    })();
     return t('bookingModal.availableFrom', {
-      date: dateLabel,
+      date: formatDateWords(hint.date, 'D MMM', i18n.language),
       time: hint.time,
     });
   };
@@ -552,9 +545,7 @@ function BookingModal({
                         <button
                           type="button"
                           className="btn btn--outline room-pick__apply"
-                          onClick={() =>
-                            applyAvailableFrom(room.availableFrom)
-                          }
+                          onClick={() => takeLaterRoom(room)}
                         >
                           {t('bookingModal.useAvailableFrom', {
                             time: room.availableFrom?.time,

@@ -29,6 +29,7 @@ export class UsersRepository {
     return this.prisma.user.create({ data });
   }
 
+  /** With endSessions every signed-in device has to sign in again. */
   update(
     id: string,
     data: Partial<{
@@ -37,7 +38,23 @@ export class UsersRepository {
       isActive: boolean;
       passwordHash: string;
     }>,
+    options: { endSessions: boolean },
   ): Promise<User> {
-    return this.prisma.user.update({ where: { id }, data });
+    return this.prisma.user.update({
+      where: { id },
+      data: {
+        ...data,
+        ...(options.endSessions
+          ? {
+              refreshTokens: {
+                updateMany: {
+                  where: { revokedAt: null },
+                  data: { revokedAt: new Date() },
+                },
+              },
+            }
+          : {}),
+      },
+    });
   }
 }

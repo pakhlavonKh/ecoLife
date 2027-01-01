@@ -1,6 +1,7 @@
 import {
   buildDayMealCounts,
   enumerateDatesInclusive,
+  hasAnyMeal,
   isPresentAtMeal,
   mealInstantForDate,
   parseMealTimes,
@@ -59,6 +60,19 @@ describe('meal forecast presence (half-open stay)', () => {
         mealInstantForDate('2026-08-07', '13:00'),
       ),
     ).toBe(false);
+  });
+});
+
+describe('hasAnyMeal', () => {
+  const stay = {
+    checkIn: parseLocalDateTime('2026-08-05', '20:00'),
+    checkOut: parseLocalDateTime('2026-08-06', '12:00'),
+  };
+
+  it('is false on a day the guests eat nothing, true once they do', () => {
+    const times = parseMealTimes(undefined);
+    expect(hasAnyMeal(stay, ['2026-08-05'], times)).toBe(false);
+    expect(hasAnyMeal(stay, ['2026-08-05', '2026-08-06'], times)).toBe(true);
   });
 });
 

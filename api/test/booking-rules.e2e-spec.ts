@@ -1,18 +1,25 @@
 /**
  * Rules that protect places, money and guest data: extra beds, deposits marked by
- * staff, part-paid requests, group bookings, closed rooms, guests who share a phone
- * and the public page of a booking.
+ * staff, part-paid requests, group bookings, closed rooms, guests who share a phone,
+ * the public page of a booking, and what staff see and may do.
  *
  * Requires PostgreSQL (DATABASE_URL) with seeded inventory.
  */
+import { randomUUID } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import {
   BookingStatus,
   PaymentProvider,
   PaymentRecordStatus,
+  UserRole,
 } from '@prisma/client';
 import request from 'supertest';
 import { BookingsService } from '../src/bookings/bookings.service';
+import {
+  addLocalDays,
+  formatLocalDate,
+  startOfLocalDay,
+} from '../src/common/utils/datetime';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { createE2eApp } from './e2e-app';
 
@@ -43,12 +50,10 @@ describe('Booking rules', () => {
     app = await createE2eApp();
     prisma = app.get(PrismaService);
 
-    const login = await request(app.getHttpServer())
-      .post('/api/v1/auth/login')
-      .send({
-        email: process.env.ADMIN_EMAIL ?? 'admin@ecolife.local',
-        password: process.env.ADMIN_PASSWORD ?? 'ChangeMeAdmin123!',
-      });
+    const login = await signIn(
+      process.env.ADMIN_EMAIL ?? 'admin@ecolife.local',
+      process.env.ADMIN_PASSWORD ?? 'ChangeMeAdmin123!',
+    );
     token = login.body.tokens.accessToken as string;
 
     for (const [key, number] of Object.entries(ROOMS)) {
@@ -93,14 +98,20 @@ describe('Booking rules', () => {
   const guest = { firstName: 'Rules', lastName: 'Guest', phone: '+998901110001' };
   const stay = { checkIn, checkOut };
 
+  const signIn = (email: string, password: string) =>
+    request(app.getHttpServer())
+      .post('/api/v1/auth/login')
+      .send({ email, password });
+
   const admin = (
     method: 'get' | 'post' | 'patch' | 'delete',
     path: string,
     body?: object,
+    as = token,
   ) =>
     request(app.getHttpServer())
       [method](`/api/v1/admin${path}`)
-      .set('Authorization', `Bearer ${token}`)
+      .set('Authorization', `Bearer ${as}`)
       .send(body);
 
   /** Booking entered by staff. */
@@ -365,6 +376,230 @@ describe('Booking rules', () => {
       expect(of(first).customer.firstName).toBe('Алишер');
       expect(of(wife).customer.firstName).toBe('Малика');
       expect(of(again).customerId).toBe(of(first).customerId);
+    });
+  });
+
+  describe('staff pages', () => {
+    /** A manager who exists only while `run` works. */
+    const withManager = async (
+      run: (manager: { id: string; email: string; password: string }) => Promise<void>,
+    ) => {
+      const manager = {
+        email: `manager-${randomUUID()}@ecolife.local`,
+        password: randomUUID(),
+      };
+      const created = await admin('post', '/users', {
+        ...manager,
+        name: 'E2E manager',
+        role: UserRole.manager,
+      });
+      expect(created.status).toBe(201);
+      try {
+        await run({ ...manager, id: created.body.id });
+      } finally {
+        await prisma.user.delete({ where: { id: created.body.id } });
+      }
+    };
+
+    it('a guest is found by the full name and by a phone with spaces', async () => {
+      const { body } = await byStaff({
+        roomId: roomIds.small,
+        adults: 1,
+        firstName: 'Anvar',
+        lastName: 'Toshmatov',
+        phone: '+998901110003',
+      });
+      const found = async (text: string) => {
+        const search = encodeURIComponent(text);
+        const bookings = await admin('get', `/bookings?search=${search}`);
+        const customers = await admin('get', `/customers?search=${search}`);
+        return [
+          bookings.body.data.some((b: { id: string }) => b.id === body.id),
+          customers.body.some(
+            (c: { phone: string }) => c.phone === body.customer.phone,
+          ),
+        ];
+      };
+
+      for (const text of [
+        'anvar toshmatov',
+        'Toshmatov  Anvar',
+        '90 111-00-03',
+        '+998 (90) 111 00 03',
+        'anvar 0003',
+      ]) {
+        expect([text, await found(text)]).toEqual([text, [true, true]]);
+      }
+      expect(await found('Anvar Karimov')).toEqual([false, false]);
+    });
+
+    it('guests of a switched-off room stay in sight and can be edited', async () => {
+      const single = await byStaff({ roomId: roomIds.small, adults: 1 });
+      const party = await group({ adults: 2 }, { adults: 2 }, { adults: 4 });
+      const later = { checkIn: '2031-05-10', checkOut: '2031-05-11' };
+      const turn = (isActive: boolean) =>
+        Promise.all(
+          [roomIds.small, roomIds.lux].map((id) =>
+            admin('patch', `/rooms/${id}`, { isActive }),
+          ),
+        );
+      const roomsOf = async (from: string, to: string) => {
+        const { body } = await admin('get', `/calendar?from=${from}&to=${to}`);
+        return body.rooms
+          .filter((r: { isActive: boolean }) => !r.isActive)
+          .map((r: { number: string }) => r.number);
+      };
+
+      await turn(false);
+      try {
+        expect(await roomsOf(checkIn, checkOut)).toEqual([
+          ROOMS.lux,
+          ROOMS.small,
+        ]);
+        expect(await roomsOf(later.checkIn, later.checkOut)).toEqual([]);
+
+        for (const { body } of [single, party]) {
+          const edited = await admin('patch', `/bookings/${body.id}`, {
+            checkOut: nextDay,
+          });
+          expect([edited.status, edited.body.checkOut]).toEqual([200, nextDay]);
+        }
+
+        // Still not for sale, not even for a guest who is moved.
+        const sold = await byStaff({ roomId: roomIds.small, adults: 1, ...later });
+        expect(sold.status).toBe(400);
+        const other = await byStaff({
+          roomId: roomIds.otherSmall,
+          adults: 1,
+          ...later,
+        });
+        const moved = await admin('patch', `/bookings/${other.body.id}`, {
+          roomId: roomIds.small,
+        });
+        expect(moved.status).toBe(400);
+      } finally {
+        await turn(true);
+      }
+    });
+
+    it('a bed is counted once when one party leaves and another arrives', async () => {
+      const day = (shift: number) =>
+        formatLocalDate(addLocalDays(startOfLocalDay(new Date()), shift));
+      const load = async () =>
+        (await admin('get', '/dashboard')).body.occupiedBeds as number;
+
+      const before = await load();
+      const leaves = await byStaff({
+        roomId: roomIds.small,
+        adults: 2,
+        checkIn: day(-1),
+        checkOut: day(0),
+      });
+      const arrives = await byStaff({
+        roomId: roomIds.small,
+        adults: 2,
+        checkIn: day(0),
+        checkOut: day(1),
+      });
+      try {
+        expect([leaves.status, arrives.status]).toEqual([201, 201]);
+        expect(await load()).toBe(before + 2);
+      } finally {
+        await admin('delete', `/bookings/${leaves.body.id}`);
+        await admin('delete', `/bookings/${arrives.body.id}`);
+      }
+    });
+
+    it('the kitchen gets every room with its own guests and dates', async () => {
+      await group({ adults: 3 }, { adults: 1, children: 1 }, { adults: 4, children: 1 });
+      const moved = await byStaff({
+        roomId: roomIds.small,
+        adults: 2,
+        checkOut: '2031-05-05',
+      });
+      const transfer = await admin('post', `/bookings/${moved.body.id}/transfer`, {
+        roomId: roomIds.otherSmall,
+        transferDate: '2031-05-02',
+        transferTime: '12:00',
+      });
+      expect(transfer.status).toBe(201);
+
+      const report = await admin(
+        'get',
+        `/exports/meal-forecast/preview?from=${checkIn}&to=${nextDay}`,
+      );
+      expect(
+        report.body.rooms.map(
+          (r: {
+            roomNumber: string;
+            adults: number;
+            children: number;
+            checkInLabel: string;
+            checkOutLabel: string;
+          }) => [
+            r.roomNumber,
+            r.adults,
+            r.children,
+            r.checkInLabel,
+            r.checkOutLabel,
+          ],
+        ),
+      ).toEqual([
+        [ROOMS.lux, 3, 0, '01/05/2031 14:00', '03/05/2031 12:00'],
+        [ROOMS.standart, 1, 1, '01/05/2031 14:00', '03/05/2031 12:00'],
+        [ROOMS.small, 2, 0, '01/05/2031 14:00', '02/05/2031 12:00'],
+        [ROOMS.otherSmall, 2, 0, '02/05/2031 12:00', '05/05/2031 12:00'],
+      ]);
+    });
+
+    it('a manager cannot erase a paid booking or the change log', async () => {
+      const paid = await byStaff({ roomId: roomIds.small, adults: 1 });
+      await admin('post', `/bookings/${paid.body.id}/payments`, {
+        provider: PaymentProvider.cash,
+        amount: '1000',
+      });
+      const unpaid = await byStaff({ roomId: roomIds.otherSmall, adults: 1 });
+
+      await withManager(async ({ email, password }) => {
+        const { body } = await signIn(email, password);
+        const erase = async (path: string) =>
+          (await admin('delete', path, undefined, body.tokens.accessToken)).status;
+        expect(await erase(`/bookings/${paid.body.id}`)).toBe(403);
+        expect(await erase('/audit-log')).toBe(403);
+        expect(await erase(`/bookings/${unpaid.body.id}`)).toBe(200);
+      });
+
+      const erased = await admin('delete', `/bookings/${paid.body.id}`);
+      expect(erased.status).toBe(200);
+      const trace = await prisma.auditLog.findFirstOrThrow({
+        where: { entityId: paid.body.id, action: 'delete' },
+      });
+      expect(trace.diff).toMatchObject({
+        paidAmount: '1000.00',
+        payments: [{ provider: PaymentProvider.cash, amount: '1000.00' }],
+      });
+    });
+
+    it('a new password signs the user out on every device', async () => {
+      await withManager(async ({ id, email, password }) => {
+        const devices = [
+          await signIn(email, password),
+          await signIn(email, password),
+        ];
+        const newPassword = randomUUID();
+        const changed = await admin('patch', `/users/${id}`, {
+          password: newPassword,
+        });
+        expect(changed.status).toBe(200);
+
+        for (const { body } of devices) {
+          const refreshed = await request(app.getHttpServer())
+            .post('/api/v1/auth/refresh')
+            .send({ refreshToken: body.tokens.refreshToken });
+          expect(refreshed.status).toBe(401);
+        }
+        expect((await signIn(email, newPassword)).status).toBe(200);
+      });
     });
   });
 });

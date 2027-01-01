@@ -4,7 +4,6 @@ import {
   IsArray,
   IsBoolean,
   IsInt,
-  IsNumberString,
   IsOptional,
   IsString,
   Max,
@@ -13,6 +12,7 @@ import {
   MinLength,
 } from 'class-validator';
 import { CATEGORY_IMAGES_MAX_COUNT } from '../../common/utils/category-images';
+import { IsPrice } from '../../common/validators/is-price';
 
 export class UpdateCategoryDto {
   @ApiPropertyOptional()
@@ -38,7 +38,7 @@ export class UpdateCategoryDto {
     description: 'Цена за взрослого / ночь (UZS)',
   })
   @IsOptional()
-  @IsNumberString()
+  @IsPrice('Цена за взрослого', { allowZero: false })
   priceAdult?: string;
 
   @ApiPropertyOptional({
@@ -46,7 +46,7 @@ export class UpdateCategoryDto {
     description: 'Цена за ребёнка / ночь (UZS)',
   })
   @IsOptional()
-  @IsNumberString()
+  @IsPrice('Цена за ребёнка', { allowZero: true })
   priceChild?: string;
 
   @ApiPropertyOptional({
@@ -54,7 +54,7 @@ export class UpdateCategoryDto {
     description: 'Цена за младенца / ночь (UZS)',
   })
   @IsOptional()
-  @IsNumberString()
+  @IsPrice('Цена за младенца', { allowZero: true })
   priceInfant?: string;
 
   @ApiPropertyOptional({

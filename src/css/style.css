@@ -722,13 +722,13 @@ p {
   gap: 1.75rem;
 }
 
+/* Never narrower than its content: on small screens the menu moves aside instead. */
 .header__tools {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   flex: 1 1 0;
   gap: 1.15rem;
-  min-width: 0;
 }
 
 .header__tools .btn--compact {
@@ -2032,7 +2032,7 @@ p {
 .booking-modal {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 130; /* above .header */
   display: grid;
   place-items: center;
   padding: 1.25rem;

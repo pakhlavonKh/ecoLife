@@ -37,13 +37,15 @@ export class AuditAdminController {
   }
 
   @Delete(':id')
-  @ApiOperation({ summary: 'Delete single audit log entry' })
+  @Roles(UserRole.admin)
+  @ApiOperation({ summary: 'Delete single audit log entry (admin only)' })
   delete(@Param('id', ParseUUIDPipe) id: string) {
     return this.auditService.delete(id);
   }
 
   @Delete()
-  @ApiOperation({ summary: 'Clear all audit log history entries' })
+  @Roles(UserRole.admin)
+  @ApiOperation({ summary: 'Clear all audit log history entries (admin only)' })
   clearAll() {
     return this.auditService.clearAll();
   }

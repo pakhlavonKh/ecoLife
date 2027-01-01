@@ -6,16 +6,19 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { BookingStatus } from '@prisma/client';
 import { isHoldExpired } from '../availability/hold';
+import { guestsBySegment } from '../bookings/booking-lines';
 import {
   addLocalDays,
   formatLocalDate,
   parseLocalDateTime,
 } from '../common/utils/datetime';
+import { totalGuests } from '../common/utils/guest-counts';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   MEAL_FORECAST_MAX_DAYS,
   buildDayMealCounts,
   enumerateDatesInclusive,
+  hasAnyMeal,
   parseMealTimes,
   type MealTimes,
   type StayForMeals,
@@ -136,43 +139,31 @@ export class MealForecastService {
       adults: b.adults,
       children: b.children,
       infants: b.infants,
-      guests: b.adults + b.children + b.infants,
+      guests: totalGuests(b),
     }));
 
     const days = buildDayMealCounts(stays, dates, mealTimes);
 
-    const rooms: MealForecastRoomRow[] = [];
-    const seen = new Set<string>();
-    for (const b of activeBookings) {
-      const contributes = dates.some((date) =>
-        (['breakfast', 'lunch', 'dinner'] as const).some((slot) => {
-          const instant = parseLocalDateTime(date, mealTimes[slot], 'date');
-          return (
-            b.checkIn.getTime() <= instant.getTime() &&
-            instant.getTime() < b.checkOut.getTime()
-          );
-        }),
-      );
-      if (!contributes) continue;
-
-      for (const br of b.bookingRooms) {
-        const key = `${br.roomId}:${b.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        rooms.push({
-          roomNumber: br.room.number,
-          cottageName: br.room.cottage.name,
-          adults: b.adults,
-          children: b.children,
-          infants: b.infants,
-          guests: br.bedsBooked,
-          checkInLabel: formatExportDateTime(b.checkIn),
-          checkOutLabel: formatExportDateTime(b.checkOut),
-          checkIn: b.checkIn,
-          checkOut: b.checkOut,
+    // Every room with its own guests and dates: a group lives in several rooms at once,
+    // a moved party in one after another.
+    const rooms: MealForecastRoomRow[] = activeBookings.flatMap((b) => {
+      const guests = guestsBySegment(b.bookingRooms, b, b.priceBreakdown);
+      return b.bookingRooms
+        .filter((segment) => hasAnyMeal(segment, dates, mealTimes))
+        .map((segment) => {
+          const counts = guests.get(segment.id)!;
+          return {
+            roomNumber: segment.room.number,
+            cottageName: segment.room.cottage.name,
+            ...counts,
+            guests: totalGuests(counts),
+            checkInLabel: formatExportDateTime(segment.checkIn),
+            checkOutLabel: formatExportDateTime(segment.checkOut),
+            checkIn: segment.checkIn,
+            checkOut: segment.checkOut,
+          };
         });
-      }
-    }
+    });
 
     rooms.sort((a, b) => {
       const byRoom = a.roomNumber.localeCompare(b.roomNumber, 'ru', {

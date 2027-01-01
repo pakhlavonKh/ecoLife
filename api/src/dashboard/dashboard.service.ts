@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { BookingStatus, PaymentRecordStatus } from '@prisma/client';
 import { activeHoldWhere } from '../availability/hold';
+import { maxOccupiedOverStay } from '../availability/occupancy';
 import {
   addLocalDays,
   formatLocalDate,
@@ -41,7 +42,7 @@ export class DashboardService {
       totalBookings,
       pendingPayments,
       totalBedsAgg,
-      occupiedBedsToday,
+      staysToday,
       revenueAgg,
       revenueByProvider,
     ] = await Promise.all([
@@ -101,7 +102,7 @@ export class DashboardService {
             },
           },
         },
-        select: { bedsBooked: true },
+        select: { bedsBooked: true, checkIn: true, checkOut: true },
       }),
       this.prisma.payment.aggregate({
         where: {
@@ -121,9 +122,16 @@ export class DashboardService {
     ]);
 
     const totalBeds = totalBedsAgg._sum.capacity ?? 0;
-    const occupiedBeds = occupiedBedsToday.reduce(
-      (sum, r) => sum + r.bedsBooked,
-      0,
+    // The busiest moment of the day. A plain sum counts the same bed twice when one
+    // party leaves in the morning and the next one arrives in the afternoon.
+    const occupiedBeds = maxOccupiedOverStay(
+      dayStart,
+      dayEnd,
+      staysToday.map(({ checkIn, checkOut, bedsBooked }) => ({
+        checkIn,
+        checkOut,
+        beds: bedsBooked,
+      })),
     );
     const occupancyPercent =
       totalBeds > 0

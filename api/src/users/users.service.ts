@@ -95,7 +95,9 @@ export class UsersService {
       });
     }
 
-    const user = await this.usersRepository.update(id, data);
+    const user = await this.usersRepository.update(id, data, {
+      endSessions: dto.password !== undefined || dto.isActive === false,
+    });
     const after = this.toView(user);
     await this.audit.write({
       actor: actor ?? { type: ActorType.admin },

@@ -9,6 +9,7 @@ import {
   roomLocksApi,
 } from '../api/adminApi';
 import { getErrorMessage } from '../api/client';
+import { useAuth } from '../auth/AuthContext';
 import type {
   AuditEntry,
   AvailableRoom,
@@ -63,6 +64,7 @@ import {
   occupyingBeds,
   type GuestCounts,
 } from '../lib/format';
+import { canDeleteBooking, confirmDeleteBooking } from '../lib/delete-booking';
 import { formatGuestName, splitGuestName } from '../lib/guest-name';
 import {
   paymentProviderLabel,
@@ -115,6 +117,7 @@ function isValidDateRange(
 
 export function BookingDetailPage() {
   const { t } = useTranslation();
+  const { user } = useAuth();
   const navigate = useNavigate();
   const { id = '' } = useParams();
   const [booking, setBooking] = useState<Booking | null>(null);
@@ -134,6 +137,8 @@ export function BookingDetailPage() {
     useState<ManualPaymentMethod>('cash');
   const [locks, setLocks] = useState<RoomLock[]>([]);
   const [lockReason, setLockReason] = useState('');
+  /** Booking with several rooms: the one to close, by default the last. */
+  const [lockRowId, setLockRowId] = useState('');
   /** Total typed by staff; null = as saved or, after a change, by the price list. */
   const [typedTotal, setTypedTotal] = useState<string | null>(null);
   const [transferOpen, setTransferOpen] = useState(false);
@@ -230,11 +235,13 @@ export function BookingDetailPage() {
     setCashAmount(formatMoneyInput(data.remainingAmount));
   }
 
-  /** Closures of the current room and those made for this booking in any room. */
-  async function loadLocks(roomId?: string) {
+  /** Closures of the given rooms and those made for this booking in any room. */
+  async function loadLocks(roomIds: readonly string[]) {
     const lists = await Promise.all([
       roomLocksApi.list({ bookingId: id }),
-      ...(roomId ? [roomLocksApi.list({ roomId })] : []),
+      ...[...new Set(roomIds)]
+        .filter(Boolean)
+        .map((roomId) => roomLocksApi.list({ roomId })),
     ]);
     const byId = new Map(
       lists.flatMap(({ data }) => data.map((l) => [l.id, l] as const)),
@@ -306,12 +313,23 @@ export function BookingDetailPage() {
     activeSegments[activeSegments.length - 1]?.roomId ??
     booking?.rooms?.[0]?.roomId;
 
+  /** What "close the room" works with: the form or, with several rooms, the chosen one. */
+  const lockRow = multiSegment
+    ? (activeSegments.find((r) => r.bookingRoomId === lockRowId) ??
+      activeSegments[activeSegments.length - 1]!)
+    : null;
+  const lockRoomId = lockRow?.roomId ?? form.roomId;
+  const lockStay = lockRow ? stayOf(lockRow) : formStay;
+  const lockRoomIds = multiSegment
+    ? activeSegments.map((r) => r.roomId)
+    : [form.roomId];
+
   useEffect(() => {
-    if (!currentRoomId) return;
+    if (!lockRoomId) return;
     let cancelled = false;
     (async () => {
       try {
-        await loadLocks(currentRoomId);
+        await loadLocks(lockRoomIds);
       } catch {
         if (!cancelled) setLocks([]);
       }
@@ -320,7 +338,7 @@ export function BookingDetailPage() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentRoomId, booking?.id]);
+  }, [lockRoomIds.join(), booking?.id]);
 
   useEffect(() => {
     if (!multiSegment) return;
@@ -556,15 +574,14 @@ export function BookingDetailPage() {
     return rem;
   }, [booking, shownTotal]);
 
-  const roomAlreadyLocked = useMemo(() => {
-    if (!form.roomId || !form.checkIn || !form.checkOut) return false;
-    return locks.some(
+  const roomAlreadyLocked =
+    Boolean(lockRoomId && lockStay.checkIn && lockStay.checkOut) &&
+    locks.some(
       (l) =>
-        l.roomId === form.roomId &&
-        l.checkIn < form.checkOut &&
-        l.checkOut > form.checkIn,
+        l.roomId === lockRoomId &&
+        l.checkIn < lockStay.checkOut &&
+        l.checkOut > lockStay.checkIn,
     );
-  }, [locks, form.roomId, form.checkIn, form.checkOut]);
 
   function onPartyGuestsChange(
     firstRoomId: string,
@@ -654,7 +671,7 @@ export function BookingDetailPage() {
         status === 'deposit_paid' ? depositMethod : undefined,
       );
       await refreshBooking();
-      void loadLocks(form.roomId).catch(() => setLocks([]));
+      void loadLocks(lockRoomIds).catch(() => setLocks([]));
       void loadAudit().catch(() => setAuditEntries([]));
       setMessage(
         t('bookingDetail.statusChanged', {
@@ -690,18 +707,15 @@ export function BookingDetailPage() {
   }
 
   async function onCloseRoom() {
-    if (!form.roomId) return;
+    if (!lockRoomId) return;
     if (!confirm(t('bookingDetail.confirmCloseRoom'))) return;
     setBusy(true);
     setError('');
     setMessage('');
     try {
       await roomLocksApi.create({
-        roomId: form.roomId,
-        checkIn: form.checkIn,
-        checkOut: form.checkOut,
-        checkInTime: form.checkInTime,
-        checkOutTime: form.checkOutTime,
+        roomId: lockRoomId,
+        ...lockStay,
         bookingId: id,
         reason:
           lockReason.trim() ||
@@ -709,7 +723,7 @@ export function BookingDetailPage() {
             code: booking?.publicCode ?? id,
           }),
       });
-      await loadLocks(form.roomId);
+      await loadLocks(lockRoomIds);
       setLockReason('');
       setMessage(t('bookingDetail.roomClosed'));
     } catch (err) {
@@ -727,7 +741,7 @@ export function BookingDetailPage() {
     setMessage('');
     try {
       await roomLocksApi.remove(lock.id);
-      await loadLocks(form.roomId);
+      await loadLocks(lockRoomIds);
       setMessage(t('bookingDetail.roomOpened', { room }));
     } catch (err) {
       setError(getErrorMessage(err));
@@ -765,7 +779,7 @@ export function BookingDetailPage() {
 
   async function onDeleteBooking() {
     if (!booking) return;
-    if (!window.confirm(t('bookings.confirmDelete', { defaultValue: 'Delete this booking permanently?' }))) {
+    if (!confirmDeleteBooking(booking)) {
       return;
     }
     setBusy(true);
@@ -792,7 +806,7 @@ export function BookingDetailPage() {
         }
         actions={
           <div className="flex items-center gap-2">
-            {booking ? (
+            {booking && canDeleteBooking(user, booking) ? (
               <Button
                 variant="danger"
                 disabled={busy}
@@ -1444,6 +1458,26 @@ export function BookingDetailPage() {
                 {t('bookingDetail.noLocks')}
               </p>
             )}
+            {lockRow ? (
+              <div className="mb-3">
+                <Field label={t('common.room')}>
+                  <Select
+                    value={lockRow.bookingRoomId}
+                    onChange={(e) => setLockRowId(e.target.value)}
+                  >
+                    {activeSegments.map((r) => (
+                      <option key={r.bookingRoomId} value={r.bookingRoomId}>
+                        {t('bookingDetail.lockRoomOption', {
+                          room: r.number,
+                          checkIn: formatDate(r.checkIn),
+                          checkOut: formatDate(r.checkOut),
+                        })}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              </div>
+            ) : null}
             <Field label={t('bookingDetail.lockReasonLabel')}>
               <Input
                 value={lockReason}
@@ -1454,7 +1488,7 @@ export function BookingDetailPage() {
             <Button
               className="mt-3 w-full"
               variant="secondary"
-              disabled={busy || !form.roomId || roomAlreadyLocked}
+              disabled={busy || !lockRoomId || roomAlreadyLocked}
               onClick={() => void onCloseRoom()}
             >
               {roomAlreadyLocked

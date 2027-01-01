@@ -377,7 +377,7 @@ export function TransferBookingModal({
                     >
                       {segmentLabel(seg.segmentIndex ?? idx)}: №{seg.number} (
                       {seg.categoryCode}, {seg.bedsBooked || seg.capacity}{' '}
-                      {t('common.bedsShort', { defaultValue: 'мест' })})
+                      {t('common.bedsShort')})
                     </option>
                   ))}
                 </Select>

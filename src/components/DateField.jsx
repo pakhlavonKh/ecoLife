@@ -3,6 +3,7 @@ import dayjs from 'dayjs';
 import { useTranslation } from 'react-i18next';
 import {
   displayToIsoDate,
+  formatDateWords,
   isoToDisplayDate,
   maskDateInput,
   todayStr,
@@ -42,12 +43,6 @@ function DateField({ value, min, onChange, required, id: idProp }) {
     dayjs(value || min || todayStr()).startOf('month'),
   );
 
-  const locale = i18n.language?.startsWith('uz')
-    ? 'uz'
-    : i18n.language?.startsWith('en')
-      ? 'en'
-      : 'ru';
-
   useEffect(() => {
     setText(isoToDisplayDate(value));
     if (value) {
@@ -85,12 +80,7 @@ function DateField({ value, min, onChange, required, id: idProp }) {
 
   const minDay = min ? dayjs(min) : null;
   const cells = useMemo(() => buildMonthCells(viewMonth), [viewMonth]);
-  const monthLabel = viewMonth
-    .toDate()
-    .toLocaleDateString(
-      locale === 'uz' ? 'uz-UZ' : locale === 'en' ? 'en-US' : 'ru-RU',
-      { month: 'long', year: 'numeric' },
-    );
+  const monthLabel = formatDateWords(viewMonth, 'MMMM YYYY', i18n.language);
 
   const pick = (iso) => {
     if (min && iso < min) return;

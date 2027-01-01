@@ -194,14 +194,18 @@ export class BookingsAdminController {
   }
 
   @Delete('bookings/:id')
-  @ApiOperation({ summary: 'Delete booking permanently from system history' })
+  @ApiOperation({
+    summary:
+      'Delete booking permanently, payments included. Managers: only bookings without payments (otherwise 403).',
+  })
   delete(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: RequestUser,
   ) {
-    return this.bookingsService.deleteBooking(id, {
-      type: ActorType.admin,
-      id: user.id,
-    });
+    return this.bookingsService.deleteBooking(
+      id,
+      { type: ActorType.admin, id: user.id },
+      { mayDeletePaid: user.role === UserRole.admin },
+    );
   }
 }

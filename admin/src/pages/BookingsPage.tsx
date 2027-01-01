@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { bookingsApi, inventoryApi } from '../api/adminApi';
 import { getErrorMessage } from '../api/client';
+import { useAuth } from '../auth/AuthContext';
 import type { Booking, Category, Cottage } from '../api/types';
 import { DateField } from '../components/DateField';
 import {
@@ -17,6 +18,7 @@ import {
   Select,
   StatusBadge,
 } from '../components/ui';
+import { canDeleteBooking, confirmDeleteBooking } from '../lib/delete-booking';
 import { formatDate, formatMoney } from '../lib/format';
 import { formatGuestName } from '../lib/guest-name';
 import { sourceLabel } from '../lib/labels';
@@ -36,6 +38,7 @@ const PAYMENTS = ['', 'unpaid', 'deposit_paid', 'paid_full', 'refunded'];
 
 export function BookingsPage() {
   const { t } = useTranslation();
+  const { user } = useAuth();
   const navigate = useNavigate();
   const [rows, setRows] = useState<Booking[]>([]);
   const [total, setTotal] = useState(0);
@@ -104,11 +107,12 @@ export function BookingsPage() {
 
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const handleDeleteBooking = async (e: React.MouseEvent, id: string) => {
+  const handleDeleteBooking = async (e: React.MouseEvent, booking: Booking) => {
     e.stopPropagation();
-    if (!window.confirm(t('bookings.confirmDelete', { defaultValue: 'Delete this booking permanently?' }))) {
+    if (!confirmDeleteBooking(booking)) {
       return;
     }
+    const { id } = booking;
     setDeletingId(id);
     try {
       await bookingsApi.delete(id);
@@ -271,14 +275,16 @@ export function BookingsPage() {
                   <PaymentBadge status={b.paymentStatus} />
                 </td>
                 <td className="px-3 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    type="button"
-                    disabled={deletingId === b.id}
-                    className="text-xs text-[var(--danger)] hover:underline disabled:opacity-50"
-                    onClick={(e) => handleDeleteBooking(e, b.id)}
-                  >
-                    {t('common.delete')}
-                  </button>
+                  {canDeleteBooking(user, b) ? (
+                    <button
+                      type="button"
+                      disabled={deletingId === b.id}
+                      className="text-xs text-[var(--danger)] hover:underline disabled:opacity-50"
+                      onClick={(e) => handleDeleteBooking(e, b)}
+                    >
+                      {t('common.delete')}
+                    </button>
+                  ) : null}
                 </td>
               </tr>
             ))}
@@ -301,7 +307,6 @@ export function BookingsPage() {
                 from: page * PAGE_SIZE + 1,
                 to: Math.min((page + 1) * PAGE_SIZE, total),
                 total,
-                defaultValue: `${page * PAGE_SIZE + 1}–${Math.min((page + 1) * PAGE_SIZE, total)} / ${total}`,
               })}
             </span>
             <div className="flex gap-2">
@@ -311,7 +316,7 @@ export function BookingsPage() {
                 onClick={() => setPage((p) => p - 1)}
                 className="rounded border border-[var(--line)] px-3 py-1 text-xs disabled:opacity-40 hover:bg-[var(--bg)]"
               >
-                {t('common.prev', { defaultValue: '←' })}
+                {t('common.prev')}
               </button>
               <span className="px-2 py-1 text-xs text-[var(--muted)]">
                 {page + 1} / {totalPages}
@@ -322,7 +327,7 @@ export function BookingsPage() {
                 onClick={() => setPage((p) => p + 1)}
                 className="rounded border border-[var(--line)] px-3 py-1 text-xs disabled:opacity-40 hover:bg-[var(--bg)]"
               >
-                {t('common.next', { defaultValue: '→' })}
+                {t('common.next')}
               </button>
             </div>
           </div>

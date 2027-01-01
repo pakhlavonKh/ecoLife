@@ -308,25 +308,43 @@ describe('interval-sweep occupancy + cleaning buffer (HOURLY Phase 2)', () => {
     ).toBe(false);
   });
 
-  it('earliestFreeAt returns checkout+buffer when room is full until then', () => {
-    const stays: OccupancyStay[] = [
-      {
-        checkIn: t('2026-08-01', '14:00'),
-        checkOut: t('2026-08-05', '12:00'),
-        beds: 7,
-      },
-    ];
-    const free = earliestFreeAt(
-      7,
-      7,
-      t('2026-08-05', '10:00'),
-      stays,
-      buffer,
-      false,
-    );
-    expect(free?.toISOString()).toBe(
-      t('2026-08-05', '13:00').toISOString(),
-    );
+  describe('earliestFreeAt', () => {
+    const full = (from: Date, to: Date): OccupancyStay => ({
+      checkIn: from,
+      checkOut: to,
+      beds: 7,
+    });
+    const first = full(t('2026-08-01', '14:00'), t('2026-08-05', '12:00'));
+    const freeFrom = (until: Date, ...stays: OccupancyStay[]) =>
+      earliestFreeAt(
+        7,
+        7,
+        t('2026-08-05', '10:00'),
+        until,
+        stays,
+        buffer,
+        false,
+      );
+
+    it('returns checkout+buffer when room is full until then', () => {
+      expect(freeFrom(t('2026-08-07', '12:00'), first)).toEqual(
+        t('2026-08-05', '13:00'),
+      );
+    });
+
+    it('is null when the room gets free only after the requested checkout', () => {
+      expect(freeFrom(t('2026-08-05', '13:00'), first)).toBeNull();
+    });
+
+    it('skips a gap that ends before the requested checkout', () => {
+      const second = full(t('2026-08-06', '14:00'), t('2026-08-07', '12:00'));
+      expect(freeFrom(t('2026-08-09', '12:00'), first, second)).toEqual(
+        t('2026-08-07', '13:00'),
+      );
+      expect(freeFrom(t('2026-08-06', '12:00'), first, second)).toEqual(
+        t('2026-08-05', '13:00'),
+      );
+    });
   });
 
   it('payment-hold-style stays occupy beds until their checkout+buffer', () => {

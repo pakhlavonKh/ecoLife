@@ -21,6 +21,10 @@ Inventory: **Cottage → Room** (capacity = beds). Booking is **per bed** (share
 - Editing dates, guests or rooms recalculates the changed rooms at the current category prices, unless staff type their own total. Untouched bookings keep their stored amounts.
 - Marking a deposit as paid records a payment for the missing part, so it counts as revenue.
 - A site request holds its places for `REQUEST_HOLD_HOURS`. Once any payment is recorded, it is no longer cancelled automatically.
+- A switched-off room is not for sale. While guests live in it, it stays in the calendar and their booking can be edited, but nobody can be moved into it.
+- The site preselects the smallest room that fits. A "free from" hint means the room stays free until the requested check-out.
+- Deleting a booking erases its payments too, so only an `admin` may delete a paid one or clear the audit log; a `manager` may delete unpaid bookings.
+- A new password or a deactivated user ends all sessions of that user.
 - `GET /api/v1/bookings/by-code/:code` works without login, so it returns no name, phone or notes.
 - Rate limits are counted per visitor; for the public site the address comes from Netlify's `x-nf-client-connection-ip` header.
 

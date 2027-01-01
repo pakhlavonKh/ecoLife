@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   UnprocessableEntityException,
@@ -11,6 +12,7 @@ import {
   ActorType,
   BookingSource,
   BookingStatus,
+  PaymentRecordStatus,
   PaymentStatus,
   Prisma,
 } from '@prisma/client';
@@ -53,6 +55,7 @@ import {
 import { isPaymentsEnabled } from '../common/utils/env-flag';
 import { normalizePhoneE164 } from '../common/utils/phone';
 import { generatePublicCode } from '../common/utils/public-code';
+import { customerSearchWhere } from '../customers/customer-search';
 import { findOrCreateCustomer } from '../customers/find-or-create-customer';
 import type { ManualPaymentProvider } from '../payments/manual-payment.constants';
 import {
@@ -526,13 +529,11 @@ export class BookingsService {
     if (filters?.paymentStatus) {
       where.paymentStatus = filters.paymentStatus;
     }
-    if (filters?.search) {
-      const q = filters.search.trim();
+    const search = filters?.search?.trim();
+    if (search) {
       where.OR = [
-        { publicCode: { contains: q, mode: 'insensitive' } },
-        { customer: { phone: { contains: q } } },
-        { customer: { firstName: { contains: q, mode: 'insensitive' } } },
-        { customer: { lastName: { contains: q, mode: 'insensitive' } } },
+        { publicCode: { contains: search, mode: 'insensitive' } },
+        { customer: customerSearchWhere(search) },
       ];
     }
 
@@ -1063,10 +1064,17 @@ export class BookingsService {
               where: { id: targetRoomId },
               include: { category: true, cottage: true },
             });
-            if (!room || !room.isActive || !room.cottage.isActive) {
+            if (!room) {
+              throw new NotFoundException('Room not found');
+            }
+            // Guests of a switched-off room keep it, but nobody may move into one.
+            const livesHere = activeSegments.some(
+              (segment) => segment.roomId === room.id,
+            );
+            if (!livesHere && (!room.isActive || !room.cottage.isActive)) {
               throw new BadRequestException('Room is not available for booking');
             }
-            if (!room.category.isActive) {
+            if (!livesHere && !room.category.isActive) {
               throw new BadRequestException('Category is not available');
             }
             const needsPlace =
@@ -1276,12 +1284,6 @@ export class BookingsService {
       throw new BadRequestException(`Calendar range must be ≤ ${maxDays} days`);
     }
 
-    const rooms = await this.prisma.room.findMany({
-      where: { isActive: true },
-      include: { cottage: true, category: true },
-      orderBy: [{ cottage: { sortOrder: 'asc' } }, { number: 'asc' }],
-    });
-
     const [bookings, locks] = await Promise.all([
       this.prisma.booking.findMany({
         where: {
@@ -1306,6 +1308,18 @@ export class BookingsService {
         orderBy: { checkIn: 'asc' },
       }),
     ]);
+
+    // A switched-off room is not for sale, but guests who live in it must stay in sight.
+    const roomsInUse = bookings.flatMap((b) =>
+      b.bookingRooms
+        .filter((br) => br.checkIn < to && br.checkOut > from)
+        .map((br) => br.roomId),
+    );
+    const rooms = await this.prisma.room.findMany({
+      where: { OR: [{ isActive: true }, { id: { in: roomsInUse } }] },
+      include: { cottage: true, category: true },
+      orderBy: [{ cottage: { sortOrder: 'asc' } }, { number: 'asc' }],
+    });
 
     const bars: Array<{
       bookingId: string;
@@ -1364,6 +1378,7 @@ export class BookingsService {
         cottageId: r.cottageId,
         cottageName: r.cottage.name,
         categoryCode: r.category.code,
+        isActive: r.isActive,
       })),
       bookings: bars,
       locks: locks.map((lock) => ({
@@ -2515,12 +2530,14 @@ export class BookingsService {
       if (!target) {
         throw new NotFoundException('One or more target rooms not found');
       }
-      if (!target.isActive || !target.cottage.isActive) {
+      // Guests of a switched-off room keep it, but nobody may move into one.
+      const livesHere = target.id === segment.roomId;
+      if (!livesHere && (!target.isActive || !target.cottage.isActive)) {
         throw new BadRequestException(
           `Target room ${target.number} is not available`,
         );
       }
-      if (!target.category.isActive) {
+      if (!livesHere && !target.category.isActive) {
         throw new BadRequestException(
           `Target category for room ${target.number} is not available`,
         );
@@ -2824,16 +2841,28 @@ export class BookingsService {
     };
   }
 
-  async deleteBooking(id: string, actor: AuditActor) {
-    const booking = await this.prisma.booking.findUnique({
-      where: { id },
-      include: { customer: true, bookingRooms: { include: { room: true } } },
-    });
-    if (!booking) {
-      throw new NotFoundException('Booking not found');
-    }
-
+  /**
+   * Erase a booking with everything that belongs to it. Its payments go too and the
+   * revenue shrinks, so only an administrator may erase a booking somebody paid for.
+   */
+  async deleteBooking(
+    id: string,
+    actor: AuditActor,
+    options: { mayDeletePaid: boolean },
+  ) {
     return this.prisma.$transaction(async (tx) => {
+      const booking = await lockBooking(tx, id);
+      const received = await tx.payment.findMany({
+        where: { bookingId: id, status: PaymentRecordStatus.succeeded },
+        orderBy: { createdAt: 'asc' },
+      });
+      const isPaid = booking.paidAmount.gt(0) || received.length > 0;
+      if (isPaid && !options.mayDeletePaid) {
+        throw new ForbiddenException(
+          'По этой брони есть оплата, удалить её может только администратор.',
+        );
+      }
+
       // 1. Delete associated payments
       await tx.payment.deleteMany({ where: { bookingId: id } });
       // 2. Delete linked room locks
@@ -2855,6 +2884,12 @@ export class BookingsService {
           phone: booking.customer.phone,
           status: booking.status,
           totalAmount: decimalToString(booking.totalAmount),
+          paidAmount: decimalToString(booking.paidAmount),
+          payments: received.map((payment) => ({
+            provider: payment.provider,
+            amount: decimalToString(payment.amount),
+            createdAt: payment.createdAt.toISOString(),
+          })),
         },
         tx,
       });

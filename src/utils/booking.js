@@ -1,4 +1,6 @@
 import dayjs from 'dayjs';
+import 'dayjs/locale/ru';
+import 'dayjs/locale/uz-latn';
 
 const CATEGORY_ORDER = { standart: 0, lux: 1 };
 
@@ -155,6 +157,17 @@ export function isValidStay(checkIn, checkOut, checkInTime, checkOutTime) {
   return tin < tout;
 }
 
+const DATE_LOCALES = { ru: 'ru', uz: 'uz-latn', en: 'en' };
+
+/**
+ * Date with the month in words. The names come from dayjs: many browsers do not know
+ * Uzbek and would print "M01 3".
+ */
+export function formatDateWords(date, template, language) {
+  const locale = DATE_LOCALES[String(language || '').slice(0, 2)] ?? 'ru';
+  return dayjs(date).locale(locale).format(template);
+}
+
 /** YYYY-MM-DD → DD/MM/YYYY */
 export function isoToDisplayDate(iso) {
   if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '';
@@ -287,6 +300,17 @@ export function normalizeAvailableRoom(raw) {
     priceInfant: priceInfant != null ? String(priceInfant) : null,
     availableFrom,
   };
+}
+
+/**
+ * The room offered first: the smallest that fits, so that two guests do not take a place
+ * in a big one, and the emptiest of equal ones.
+ */
+export function bestFitRoom(rooms) {
+  return [...rooms].sort(
+    (a, b) =>
+      a.capacity - b.capacity || b.remainingBeds - a.remainingBeds,
+  )[0];
 }
 
 /** Digits-only national part (9) from any input; display as +998 XX XXX XX XX */

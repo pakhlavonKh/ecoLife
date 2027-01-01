@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { ActorType, Prisma } from '@prisma/client';
+import { ActorType } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import {
   formatLocalDate,
@@ -12,6 +12,7 @@ import {
 import { decimalToString } from '../common/utils/money';
 import { normalizePhoneE164 } from '../common/utils/phone';
 import { PrismaService } from '../prisma/prisma.service';
+import { customerSearchWhere } from './customer-search';
 import { UpdateCustomerDto } from './dto/update-customer.dto';
 
 @Injectable()
@@ -22,18 +23,8 @@ export class CustomersService {
   ) {}
 
   async list(search?: string) {
-    const where: Prisma.CustomerWhereInput = {};
-    if (search?.trim()) {
-      const q = search.trim();
-      where.OR = [
-        { phone: { contains: q } },
-        { firstName: { contains: q, mode: 'insensitive' } },
-        { lastName: { contains: q, mode: 'insensitive' } },
-      ];
-    }
-
     const rows = await this.prisma.customer.findMany({
-      where,
+      where: search?.trim() ? customerSearchWhere(search) : {},
       include: { _count: { select: { bookings: true } } },
       orderBy: { updatedAt: 'desc' },
       take: 200,

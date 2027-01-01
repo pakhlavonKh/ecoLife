@@ -18,6 +18,8 @@ export type MealSlot = 'breakfast' | 'lunch' | 'dinner';
 
 export type MealTimes = Record<MealSlot, string>;
 
+export const MEAL_SLOTS: readonly MealSlot[] = ['breakfast', 'lunch', 'dinner'];
+
 export const DEFAULT_MEAL_TIMES: MealTimes = {
   breakfast: DEFAULT_MEAL_BREAKFAST_TIME,
   lunch: DEFAULT_MEAL_LUNCH_TIME,
@@ -61,6 +63,23 @@ export function mealInstantForDate(dateStr: string, timeHhMm: string): Date {
   return parseLocalDateTime(dateStr, timeHhMm, 'date');
 }
 
+/** True when the stay covers at least one meal of the given days. */
+export function hasAnyMeal(
+  stay: { checkIn: Date; checkOut: Date },
+  dates: readonly string[],
+  mealTimes: MealTimes,
+): boolean {
+  return dates.some((date) =>
+    MEAL_SLOTS.some((slot) =>
+      isPresentAtMeal(
+        stay.checkIn,
+        stay.checkOut,
+        mealInstantForDate(date, mealTimes[slot]),
+      ),
+    ),
+  );
+}
+
 export function enumerateDatesInclusive(from: string, to: string): string[] {
   const start = parseLocalDateTime(from, { hours: 0, minutes: 0 }, 'from');
   const end = parseLocalDateTime(to, { hours: 0, minutes: 0 }, 'to');
@@ -89,7 +108,6 @@ export function buildDayMealCounts(
   dates: string[],
   mealTimes: MealTimes,
 ): DayMealCounts[] {
-  const slots: MealSlot[] = ['breakfast', 'lunch', 'dinner'];
   return dates.map((date) => {
     const counts: Record<MealSlot, GuestCountBreakdown> = {
       breakfast: { adults: 0, children: 0, infants: 0, total: 0 },
@@ -98,7 +116,7 @@ export function buildDayMealCounts(
     };
 
     for (const stay of stays) {
-      for (const slot of slots) {
+      for (const slot of MEAL_SLOTS) {
         const instant = mealInstantForDate(date, mealTimes[slot]);
         if (isPresentAtMeal(stay.checkIn, stay.checkOut, instant)) {
           const a = stay.adults ?? 0;

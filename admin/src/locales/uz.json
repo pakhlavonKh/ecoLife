@@ -60,6 +60,9 @@
     "show": "Ko‘rsatish",
     "hide": "Yashirish",
     "delete": "O‘chirish",
+    "prev": "Oldingi",
+    "next": "Keyingi",
+    "bedsShort": "o‘rin",
     "copy": "nusxa olish",
     "guestNamePlaceholder": "Ism va familiya",
     "unknownError": "Noma’lum xatolik",
@@ -135,7 +138,10 @@
     "colStatus": "Holat",
     "colPayment": "To‘lov",
     "roomWithCategory": "{{number}} ({{categoryCode}})",
-    "empty": "Bronlar topilmadi"
+    "empty": "Bronlar topilmadi",
+    "paginationInfo": "{{total}} tadan {{from}}–{{to}}",
+    "confirmDelete": "Bu bron bazadan butunlay o‘chirilsinmi?",
+    "confirmDeletePaid": "Bu bron bo‘yicha {{amount}} to‘langan. Bronni o‘chirsangiz, bu pul tushumdan ham yo‘qoladi. Xonani bo‘shatish uchun bronni bekor qilish kifoya.\n\nBaribir butunlay o‘chirilsinmi?"
   },
   "bookingCreate": {
     "title": "Qo‘lda bron",
@@ -199,6 +205,7 @@
     "roomOpened": "{{room}}-xona yana ochildi",
     "lockReasonLabel": "Sabab (ixtiyoriy)",
     "lockReasonPlaceholder": "Guruh butun xonani band qildi",
+    "lockRoomOption": "№{{room}}: {{checkIn}}–{{checkOut}}",
     "lockLine": "{{room}}: {{checkIn}}–{{checkOut}} · {{reason}}",
     "noLocks": "Kesishuvchi sanalarga lock yo‘q",
     "cashTitle": "To‘lovni belgilash",
@@ -342,6 +349,7 @@
     "segmentLabel": "{{roomNumber}} · {{beds}}/{{capacity}} · {{checkInTime}}–{{checkOutTime}}",
     "segmentTitle": "{{code}} · {{customerName}} · {{beds}}/{{capacity}} · {{checkIn}}–{{checkOut}} · {{status}}",
     "occupiedHint": "{{occupied}}/{{capacity}} band",
+    "roomOff": "o‘chirilgan",
     "fullLockHint": "yopiq",
     "lockLabel": "lock",
     "lockTitle": "Yopiq {{checkIn}}–{{checkOut}} · {{reason}}. Xonani ochish uchun bosing.",

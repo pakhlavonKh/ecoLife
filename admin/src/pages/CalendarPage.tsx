@@ -487,6 +487,11 @@ export function CalendarPage() {
                         capacity: room.capacity,
                       })}
                     </span>
+                    {!room.isActive ? (
+                      <span className="ml-1 rounded bg-stone-200 px-1 text-[10px] font-normal text-stone-700">
+                        {t('calendar.roomOff')}
+                      </span>
+                    ) : null}
                   </div>
                   <div className="text-[10px] text-[var(--muted)]">
                     {t('calendar.roomMeta', {

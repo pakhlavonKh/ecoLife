@@ -60,6 +60,9 @@
     "show": "Показать",
     "hide": "Скрыть",
     "delete": "Удалить",
+    "prev": "Назад",
+    "next": "Вперёд",
+    "bedsShort": "мест",
     "copy": "копировать",
     "guestNamePlaceholder": "Имя и фамилия",
     "unknownError": "Неизвестная ошибка",
@@ -136,7 +139,9 @@
     "colPayment": "Оплата",
     "roomWithCategory": "{{number}} ({{categoryCode}})",
     "empty": "Брони не найдены",
-    "confirmDelete": "Удалить эту бронь навсегда из базы?"
+    "paginationInfo": "{{from}}–{{to}} из {{total}}",
+    "confirmDelete": "Удалить эту бронь навсегда из базы?",
+    "confirmDeletePaid": "По этой брони оплачено {{amount}}. Если её удалить, эти деньги пропадут из выручки. Чтобы просто освободить номер, отмените бронь.\n\nВсё равно удалить навсегда?"
   },
   "bookingCreate": {
     "title": "Ручная бронь",
@@ -200,6 +205,7 @@
     "roomOpened": "Номер {{room}} снова открыт",
     "lockReasonLabel": "Причина (необязательно)",
     "lockReasonPlaceholder": "Группа выкупила весь номер",
+    "lockRoomOption": "№{{room}}: {{checkIn}}–{{checkOut}}",
     "lockLine": "{{room}}: {{checkIn}}–{{checkOut}} · {{reason}}",
     "noLocks": "Локов на пересекающиеся даты нет",
     "cashTitle": "Отметить оплату",
@@ -343,6 +349,7 @@
     "segmentLabel": "{{roomNumber}} · {{beds}}/{{capacity}} · {{checkInTime}}–{{checkOutTime}}",
     "segmentTitle": "{{code}} · {{customerName}} · {{beds}}/{{capacity}} · {{checkIn}}–{{checkOut}} · {{status}}",
     "occupiedHint": "{{occupied}}/{{capacity}} занято",
+    "roomOff": "выключен",
     "fullLockHint": "закрыт",
     "lockLabel": "лок",
     "lockTitle": "Закрыт {{checkIn}}–{{checkOut}} · {{reason}}. Нажмите, чтобы открыть номер.",

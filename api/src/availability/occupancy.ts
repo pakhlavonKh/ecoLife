@@ -164,16 +164,15 @@ export function hasOverlappingLock(
 }
 
 /**
- * Earliest instant at which `guests` beds become free for a new stay of any
- * length starting then (after cleaning on released beds). Returns null if the
- * room never frees enough within the scanned stays, or `from` if already free.
- *
- * Used later by public "available from HH:MM" hints; kept pure here for tests.
+ * Earliest instant from which `guests` beds stay free until `until`, cleaning after
+ * the previous guests included: whoever arrives then can keep the room for the rest of
+ * the requested stay. Null when there is no such moment.
  */
 export function earliestFreeAt(
   capacity: number,
   guests: number,
   from: Date,
+  until: Date,
   stays: OccupancyStay[],
   bufferMinutes: number,
   locked: boolean,
@@ -181,41 +180,21 @@ export function earliestFreeAt(
   if (locked || guests < 1 || guests > capacity) {
     return null;
   }
-  if (
-    canAcceptGuests(
-      capacity,
-      maxOccupiedOverStay(
-        from,
-        addMinutes(from, 1),
-        stays,
-        bufferMinutes,
+  // Beds are released only when a stay (with its cleaning) ends.
+  const candidates = [
+    from,
+    ...stays.map((stay) => toEffectiveStay(stay, bufferMinutes).end),
+  ]
+    .filter((at) => at >= from && at < until)
+    .sort((a, b) => a.getTime() - b.getTime());
+  return (
+    candidates.find((at) =>
+      canAcceptGuests(
+        capacity,
+        maxOccupiedOverStay(at, until, stays, bufferMinutes),
+        guests,
+        false,
       ),
-      guests,
-      false,
-    )
-  ) {
-    return from;
-  }
-
-  const bufferMs = Math.max(0, bufferMinutes) * MS_PER_MINUTE;
-  const candidates = new Set<number>([from.getTime()]);
-  for (const s of stays) {
-    const stayBufferMs = s.skipCleaningBuffer ? 0 : bufferMs;
-    candidates.add(s.checkOut.getTime() + stayBufferMs);
-  }
-  const sorted = [...candidates].filter((t) => t >= from.getTime()).sort((a, b) => a - b);
-
-  for (const t of sorted) {
-    const instant = new Date(t);
-    const occ = maxOccupiedOverStay(
-      instant,
-      addMinutes(instant, 1),
-      stays,
-      bufferMinutes,
-    );
-    if (canAcceptGuests(capacity, occ, guests, false)) {
-      return instant;
-    }
-  }
-  return null;
+    ) ?? null
+  );
 }

@@ -325,6 +325,8 @@ export type CalendarData = {
     cottageId: string;
     cottageName: string;
     categoryCode: string;
+    /** False: the room is switched off and is shown only because guests live in it. */
+    isActive: boolean;
   }>;
   bookings: Array<{
     bookingId: string;

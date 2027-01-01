@@ -510,22 +510,18 @@ export class AvailabilityService {
         bufferMinutes,
       );
       const rem = remainingBeds(room.capacity, maxOccupied, locked);
-      let availableFrom: Date | null = null;
-      if (guests != null && rem < guests) {
-        const freeAt = earliestFreeAt(
-          room.capacity,
-          guests,
-          checkIn,
-          stays,
-          bufferMinutes,
-          locked,
-        );
-        // Only surface a later start; "already free at checkIn" is contradictory
-        // when rem < guests (e.g. lock or stay length conflict).
-        if (freeAt && freeAt.getTime() > checkIn.getTime()) {
-          availableFrom = freeAt;
-        }
-      }
+      const availableFrom =
+        guests != null && rem < guests
+          ? earliestFreeAt(
+              room.capacity,
+              guests,
+              checkIn,
+              checkOut,
+              stays,
+              bufferMinutes,
+              locked,
+            )
+          : null;
       annotated.push({ ...room, remainingBeds: rem, availableFrom });
     }
     return annotated;
