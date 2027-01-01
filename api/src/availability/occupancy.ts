@@ -8,6 +8,12 @@
  */
 import { addMinutes, MS_PER_MINUTE } from '../common/utils/datetime';
 
+/**
+ * Staff may put this many guests above the room's capacity (extra beds), but only
+ * when the party has the room to itself. The public site never gets extra places.
+ */
+export const STAFF_EXTRA_GUESTS = 2;
+
 export type OccupancyStay = {
   checkIn: Date;
   checkOut: Date;
@@ -119,6 +125,11 @@ export function remainingBeds(
   return Math.max(0, capacity - maxOccupied);
 }
 
+/**
+ * Can `guests` more people sleep in the room? Extra places (maxExtraCapacity)
+ * stretch an EMPTY room only: next to other guests the real beds are the limit,
+ * otherwise each following party would get its own "+2" and the room is oversold.
+ */
 export function canAcceptGuests(
   capacity: number,
   maxOccupied: number,
@@ -129,8 +140,11 @@ export function canAcceptGuests(
   if (locked || guests < 1) {
     return false;
   }
+  if (remainingBeds(capacity, maxOccupied, locked) >= guests) {
+    return true;
+  }
   const maxExtra = options?.maxExtraCapacity ?? 0;
-  return remainingBeds(capacity, maxOccupied, locked) + maxExtra >= guests;
+  return maxOccupied === 0 && capacity + maxExtra >= guests;
 }
 
 /** True if any lock stay overlaps [checkIn, checkOut) (half-open). */

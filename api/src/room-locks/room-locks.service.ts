@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { ActorType, Prisma } from '@prisma/client';
+import { ActorType, Prisma, type RoomLock } from '@prisma/client';
 import { AvailabilityService } from '../availability/availability.service';
 import {
   formatLocalDate,
@@ -37,6 +37,8 @@ function isLockExclusion(error: unknown): boolean {
     msg.includes('exclusion')
   );
 }
+
+type Actor = { type: ActorType; id?: string | null };
 
 @Injectable()
 export class RoomLocksService {
@@ -237,5 +239,68 @@ export class RoomLocksService {
       }
       throw error;
     }
+  }
+
+  /** Open a closed room again. */
+  async remove(id: string, actor: Actor) {
+    return this.prisma.$transaction(async (tx) => {
+      const lock = await tx.roomLock.findUnique({
+        where: { id },
+        include: { room: true },
+      });
+      if (!lock) {
+        throw new NotFoundException('Номер уже открыт');
+      }
+      await this.deleteLocks(tx, [lock], actor);
+      return { success: true, id, roomNumber: lock.room.number };
+    });
+  }
+
+  /**
+   * Open the rooms that were closed for a booking. Called when the booking stops
+   * occupying places: a room closed for nobody would silently stay off sale.
+   */
+  async releaseForBooking(
+    tx: Prisma.TransactionClient,
+    bookingId: string,
+    actor: Actor,
+  ): Promise<void> {
+    const locks = await tx.roomLock.findMany({
+      where: { bookingId },
+      include: { room: true },
+    });
+    await this.deleteLocks(tx, locks, actor);
+  }
+
+  private async deleteLocks(
+    tx: Prisma.TransactionClient,
+    locks: Array<RoomLock & { room: { number: string } }>,
+    actor: Actor,
+  ): Promise<void> {
+    if (locks.length === 0) {
+      return;
+    }
+    await tx.roomLock.deleteMany({
+      where: { id: { in: locks.map((lock) => lock.id) } },
+    });
+    await tx.auditLog.createMany({
+      data: locks.map((lock) => ({
+        actorType: actor.type,
+        actorId: actor.id ?? null,
+        entity: 'room_lock',
+        entityId: lock.id,
+        action: 'delete',
+        diff: {
+          before: {
+            roomId: lock.roomId,
+            roomNumber: lock.room.number,
+            checkIn: formatLocalDate(lock.checkIn),
+            checkOut: formatLocalDate(lock.checkOut),
+            reason: lock.reason,
+            bookingId: lock.bookingId,
+          },
+        },
+      })),
+    });
   }
 }

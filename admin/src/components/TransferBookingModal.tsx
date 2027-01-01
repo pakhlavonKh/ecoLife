@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { availabilityApi, bookingsApi, inventoryApi } from '../api/adminApi';
 import { getErrorMessage } from '../api/client';
 import type { AvailableRoom, Booking, Category } from '../api/types';
+import { maxGuests } from '../lib/booking-rooms';
 import {
   calcAgeTotal,
   calendarNights,
@@ -140,15 +141,19 @@ export function TransferBookingModal({
   const segmentEndTime =
     covering?.checkOutTime || booking.checkOutTime || '12:00';
 
-  const segmentBeds = useMemo(() => {
-    if (covering?.bedsBooked && covering.bedsBooked > 0) {
-      return covering.bedsBooked;
-    }
-    if (activeSegments.length === 1) {
-      return occupyingBeds(booking.adults, booking.children);
-    }
-    return covering?.capacity ?? 1;
-  }, [covering, activeSegments.length, booking.adults, booking.children]);
+  /** Guests of the chosen room only — a group has its own guests in every room. */
+  const segmentCounts = useMemo(
+    () => ({
+      adults: covering?.adults ?? booking.adults,
+      children: covering?.children ?? booking.children,
+      infants: covering?.infants ?? booking.infants,
+    }),
+    [covering, booking.adults, booking.children, booking.infants],
+  );
+  const segmentBeds = occupyingBeds(
+    segmentCounts.adults,
+    segmentCounts.children,
+  );
 
   useEffect(() => {
     if (!open || !transferDate || !segmentEnd) return;
@@ -168,9 +173,7 @@ export function TransferBookingModal({
               (r) =>
                 r.id !== covering?.roomId &&
                 !bookedRoomIds.has(r.id) &&
-                r.remainingBeds > 0 &&
-                r.remainingBeds + 2 >= segmentBeds &&
-                r.capacity + 2 >= segmentBeds,
+                maxGuests(r) >= segmentBeds,
             ),
           );
         }
@@ -221,40 +224,6 @@ export function TransferBookingModal({
     }
     return remaining;
   }, [covering, booking, transferDate, livedNights]);
-
-  const segmentCounts = useMemo(() => {
-    if (activeSegments.length === 1) {
-      return {
-        adults: booking.adults,
-        children: booking.children,
-        infants: booking.infants,
-      };
-    }
-    const pbRooms = (booking.priceBreakdown as any)?.rooms;
-    const match = Array.isArray(pbRooms)
-      ? pbRooms.find((r: any) => r.roomId === covering?.roomId)
-      : null;
-    if (match) {
-      return {
-        adults: match.adults ?? segmentBeds,
-        children: match.children ?? 0,
-        infants: match.infants ?? 0,
-      };
-    }
-    return {
-      adults: segmentBeds,
-      children: 0,
-      infants: 0,
-    };
-  }, [
-    activeSegments.length,
-    booking.adults,
-    booking.children,
-    booking.infants,
-    booking.priceBreakdown,
-    covering?.roomId,
-    segmentBeds,
-  ]);
 
   const moneyPreview = useMemo(() => {
     if (!selected || !oldCat) return null;

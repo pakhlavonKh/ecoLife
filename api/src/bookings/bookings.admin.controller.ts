@@ -106,17 +106,19 @@ export class BookingsAdminController {
   @Patch('bookings/:id/status')
   @ApiOperation({
     summary:
-      'Transition booking status (illegal transitions → 422). Releases inventory on cancel/check-out.',
+      'Transition booking status (illegal transitions → 422). Releases inventory on cancel/check-out. deposit_paid records the missing part of the deposit as an offline payment.',
   })
   transition(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: TransitionStatusDto,
     @CurrentUser() user: RequestUser,
   ) {
-    return this.bookingsService.transitionStatus(id, dto.status, {
-      type: ActorType.admin,
-      id: user.id,
-    });
+    return this.bookingsService.transitionStatus(
+      id,
+      dto.status,
+      { type: ActorType.admin, id: user.id },
+      dto.paymentMethod,
+    );
   }
 
   @Post('bookings/:id/transfer')

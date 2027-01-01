@@ -78,13 +78,13 @@ const ALL_STAFF_ROLES: TelegramStaffRole[] = [
 
 /** Default age-based prices (UZS / person / night). */
 const LUX_PRICES = {
-  priceAdult: '800000.00',
-  priceChild: '400000.00',
+  priceAdult: '1200000.00',
+  priceChild: '600000.00',
   priceInfant: '0.00',
 };
 const STANDART_PRICES = {
-  priceAdult: '600000.00',
-  priceChild: '300000.00',
+  priceAdult: '800000.00',
+  priceChild: '400000.00',
   priceInfant: '0.00',
 };
 

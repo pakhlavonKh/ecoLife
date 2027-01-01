@@ -1,8 +1,11 @@
 import { BadRequestException } from '@nestjs/common';
 import { parseLocalDateTime } from '../../common/utils/datetime';
+import { toDecimal } from '../../common/utils/money';
 import {
   calcExtendMoney,
+  calcRoomsExtendMoney,
   calcTransferMoney,
+  divideAmount,
   splitStayAtTransfer,
 } from '../transfer-math';
 
@@ -198,5 +201,61 @@ describe('transfer-math — extend amount', () => {
     });
     expect(bargained.appliedAddedAmount.toFixed(2)).toBe('2000000.00');
     expect(bargained.newTotal.toFixed(2)).toBe('5000000.00');
+  });
+
+  it('a later hour on the same day is paid as one night', () => {
+    const money = calcExtendMoney({
+      previousCheckIn: t('2026-08-01', '14:00'),
+      previousCheckOut: t('2026-08-03', '12:00'),
+      newCheckOut: t('2026-08-03', '20:00'),
+      counts: { adults: 2, children: 0, infants: 0 },
+      prices: standart,
+      previousTotal: '2400000',
+    });
+    expect(money.addedNights).toBe(1);
+    expect(money.catalogAddedAmount.toFixed(2)).toBe('1200000.00');
+  });
+
+  describe('group booking', () => {
+    const group = {
+      previousCheckIn: t('2026-08-01', '14:00'),
+      previousCheckOut: t('2026-08-03', '12:00'),
+      newCheckOut: t('2026-08-04', '12:00'),
+      rooms: [
+        { counts: { adults: 2, children: 0, infants: 0 }, prices: lux },
+        { counts: { adults: 1, children: 1, infants: 0 }, prices: standart },
+      ],
+      previousTotal: '5000000',
+    };
+
+    it('charges every room its own guests and prices', () => {
+      const money = calcRoomsExtendMoney(group);
+      expect(money.roomAmounts.map((a) => a.toFixed(2))).toEqual([
+        '1600000.00',
+        '900000.00',
+      ]);
+      expect(money.newTotal.toFixed(2)).toBe('7500000.00');
+    });
+
+    it('divides a negotiated amount between the rooms without losing a tiyin', () => {
+      const money = calcRoomsExtendMoney({
+        ...group,
+        addedAmountOverride: '1000000',
+      });
+      expect(money.roomAmounts.map((a) => a.toFixed(2))).toEqual([
+        '640000.00',
+        '360000.00',
+      ]);
+      expect(money.newTotal.toFixed(2)).toBe('6000000.00');
+    });
+
+    it('the last share takes the rounding, free rooms share equally', () => {
+      const shares = (amount: string, weights: number[]) =>
+        divideAmount(toDecimal(amount), weights.map(toDecimal)).map((a) =>
+          a.toFixed(2),
+        );
+      expect(shares('100', [1, 1, 1])).toEqual(['33.33', '33.33', '33.34']);
+      expect(shares('100', [0, 0])).toEqual(['50.00', '50.00']);
+    });
   });
 });

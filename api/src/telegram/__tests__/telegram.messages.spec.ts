@@ -702,6 +702,31 @@ describe('telegram.messages', () => {
       expect(text).toMatch(/Доплата: .*600.?000 UZS/);
       expect(text).not.toContain('Момент переезда');
     });
+
+    it('lists every room of an extended group', () => {
+      const room = {
+        ...sampleTransferPayload.from,
+        roomNumber: '305',
+        categoryCode: 'standart',
+      };
+      const text = formatTransferred(
+        {
+          ...sampleTransferPayload,
+          operation: 'extend',
+          releasedBeds: 0,
+          previousCheckOut: '2026-08-03',
+          previousCheckOutTime: '12:00',
+          from: room,
+          to: room,
+          alsoExtended: [{ cottageName: room.cottageName, roomNumber: '301' }],
+        },
+        'full',
+        'ru',
+      );
+      expect(text?.match(/305, .* \/ 301/g)).toHaveLength(2);
+      // The rooms may be of different classes, so no single class is named.
+      expect(text).not.toContain('standart');
+    });
   });
 
   describe('stats period helpers', () => {

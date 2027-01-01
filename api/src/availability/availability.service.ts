@@ -21,17 +21,24 @@ import {
   formatLocalTime,
 } from '../common/utils/datetime';
 import { PrismaService } from '../prisma/prisma.service';
+import { lockRoomRows, type BookingWithRooms } from '../common/db/row-locks';
+import { isHoldExpired } from './hold';
 import {
   canAcceptGuests,
   earliestFreeAt,
   hasOverlappingLock,
   maxOccupiedOverStay,
   remainingBeds,
+  STAFF_EXTRA_GUESTS,
   type OccupancyStay,
 } from './occupancy';
 
 export const BEDS_UNAVAILABLE_MESSAGE =
   'на эти дату и время в номере не осталось мест';
+
+export const EXPIRED_HOLD_RESOLD_MESSAGE =
+  'Срок заявки истёк, и её места уже заняла другая бронь. ' +
+  'Оформите гостю новую бронь на другой номер или другие даты.';
 
 export type AvailableFromHint = {
   /** Absolute instant beds become free (ISO). */
@@ -134,7 +141,8 @@ export class AvailabilityService {
   /**
    * Active bed stays whose effective interval (stay + cleaning buffer) overlaps
    * [checkIn, checkOut). Expired pending_payment holds are ignored even before
-   * the worker runs. The buffer is not stored — it only widens the load window.
+   * the worker runs — same rule as isHoldExpired (./hold.ts).
+   * The buffer is not stored — it only widens the load window.
    */
   async loadActiveStaysByRoom(
     roomIds: string[],
@@ -177,6 +185,7 @@ export class AvailabilityService {
           b.status <> ${BookingStatus.pending_payment}::booking_status
           OR b.expires_at IS NULL
           OR b.expires_at > NOW()
+          OR b.paid_amount > 0
         )
         AND (${excludeId}::uuid IS NULL OR b.id <> ${excludeId}::uuid)
     `;
@@ -196,14 +205,16 @@ export class AvailabilityService {
 
   /**
    * Rooms that have a room_lock overlapping [checkIn, checkOut).
+   * excludeBookingId: a room closed FOR a booking stays open to that booking.
    */
   async findLockedRoomIds(
     checkIn: Date,
     checkOut: Date,
     tx: TxClient = this.prisma,
-    options?: { roomIds?: string[] },
+    options?: { roomIds?: string[]; excludeBookingId?: string },
   ): Promise<Set<string>> {
     const roomIds = options?.roomIds;
+    const excludeId = options?.excludeBookingId ?? null;
     const rows =
       roomIds && roomIds.length > 0
         ? await tx.$queryRaw<{ room_id: string }[]>`
@@ -212,6 +223,7 @@ export class AvailabilityService {
             WHERE rl.room_id IN (${Prisma.join(roomIds.map((id) => Prisma.sql`${id}::uuid`))})
               AND rl.check_in < ${checkOut}::timestamptz
               AND rl.check_out > ${checkIn}::timestamptz
+              AND (${excludeId}::uuid IS NULL OR rl.booking_id IS DISTINCT FROM ${excludeId}::uuid)
           `
         : roomIds && roomIds.length === 0
           ? []
@@ -220,6 +232,7 @@ export class AvailabilityService {
             FROM room_locks rl
             WHERE rl.check_in < ${checkOut}::timestamptz
               AND rl.check_out > ${checkIn}::timestamptz
+              AND (${excludeId}::uuid IS NULL OR rl.booking_id IS DISTINCT FROM ${excludeId}::uuid)
           `;
     return new Set(rows.map((r) => r.room_id));
   }
@@ -250,6 +263,7 @@ export class AvailabilityService {
     const stays = staysByRoom.get(roomId) ?? [];
     const lockedIds = await this.findLockedRoomIds(checkIn, checkOut, tx, {
       roomIds: [roomId],
+      excludeBookingId: options?.excludeBookingId,
     });
     const locked = lockedIds.has(roomId);
     const maxOccupied = maxOccupiedOverStay(
@@ -266,9 +280,32 @@ export class AvailabilityService {
   }
 
   /**
-   * Throws 409 if the room cannot accept `guests` for the stay
-   * (effective bed capacity over the time window, or overlapping room_lock).
+   * Can the room take `guests` more people for the stay
+   * (effective bed capacity over the time window, no overlapping room_lock)?
    */
+  async roomAcceptsGuests(
+    roomId: string,
+    capacity: number,
+    guests: number,
+    checkIn: Date,
+    checkOut: Date,
+    tx: TxClient,
+    options?: { excludeBookingId?: string; maxExtraCapacity?: number },
+  ): Promise<boolean> {
+    const snap = await this.getRoomStaySnapshot(
+      roomId,
+      capacity,
+      checkIn,
+      checkOut,
+      tx,
+      options,
+    );
+    return canAcceptGuests(capacity, snap.maxOccupied, guests, snap.locked, {
+      maxExtraCapacity: options?.maxExtraCapacity,
+    });
+  }
+
+  /** Throws 409 if the room cannot accept `guests` for the stay. */
   async assertRoomAcceptsGuests(
     roomId: string,
     capacity: number,
@@ -278,20 +315,53 @@ export class AvailabilityService {
     tx: TxClient,
     options?: { excludeBookingId?: string; maxExtraCapacity?: number },
   ): Promise<void> {
-    const snap = await this.getRoomStaySnapshot(
+    const accepts = await this.roomAcceptsGuests(
       roomId,
       capacity,
+      guests,
       checkIn,
       checkOut,
       tx,
       options,
     );
-    if (
-      !canAcceptGuests(capacity, snap.maxOccupied, guests, snap.locked, {
-        maxExtraCapacity: options?.maxExtraCapacity,
-      })
-    ) {
+    if (!accepts) {
       throw new ConflictException(BEDS_UNAVAILABLE_MESSAGE);
+    }
+  }
+
+  /**
+   * The beds of an unpaid hold go back on sale the moment it runs out, even before
+   * the worker cancels the booking. Money may still be taken for it, but only while
+   * nobody else has booked those beds. The booking row must be locked already.
+   */
+  async assertExpiredHoldNotResold(
+    tx: Prisma.TransactionClient,
+    booking: BookingWithRooms,
+  ): Promise<void> {
+    if (!isHoldExpired(booking, new Date())) {
+      return;
+    }
+    const segments = booking.bookingRooms.filter((br) => br.isActive);
+    await lockRoomRows(
+      tx,
+      segments.map((br) => br.roomId),
+    );
+    for (const segment of segments) {
+      const stillFree = await this.roomAcceptsGuests(
+        segment.roomId,
+        segment.room.capacity,
+        segment.bedsBooked,
+        segment.checkIn,
+        segment.checkOut,
+        tx,
+        {
+          excludeBookingId: booking.id,
+          maxExtraCapacity: STAFF_EXTRA_GUESTS,
+        },
+      );
+      if (!stillFree) {
+        throw new ConflictException(EXPIRED_HOLD_RESOLD_MESSAGE);
+      }
     }
   }
 
@@ -421,7 +491,10 @@ export class AvailabilityService {
         ...options,
         bufferMinutes,
       }),
-      this.findLockedRoomIds(checkIn, checkOut, this.prisma, { roomIds }),
+      this.findLockedRoomIds(checkIn, checkOut, this.prisma, {
+        roomIds,
+        excludeBookingId: options?.excludeBookingId,
+      }),
     ]);
 
     const annotated: Array<

@@ -21,11 +21,11 @@ describe('Booking happy path (Phase 9)', () => {
 
   const checkIn = '2031-03-01';
   const checkOut = '2031-03-03';
-  /** Seed: standart 600_000 / bed / night × 2 guests × 2 nights */
-  const expectedTotal = '2400000.00';
+  /** Seed: standart 800_000 / adult / night × 2 guests × 2 nights */
+  const expectedTotal = '3200000.00';
   /** deposit_percent = 30 for standart */
-  const expectedDeposit = '720000.00';
-  const expectedRemaining = '1680000.00';
+  const expectedDeposit = '960000.00';
+  const expectedRemaining = '2240000.00';
 
   beforeAll(async () => {
     app = await createE2eApp();
@@ -166,7 +166,7 @@ describe('Booking happy path (Phase 9)', () => {
 
     expect(blockedCheckOut.status).toBe(422);
     expect(blockedCheckOut.body.message).toContain('задолженность');
-    expect(blockedCheckOut.body.message).toContain('1 680 000 UZS');
+    expect(blockedCheckOut.body.message).toContain('2 240 000 UZS');
 
     // 6) Admin records cash for the remaining balance → paid_full
     const cash = await request(app.getHttpServer())

@@ -7,14 +7,22 @@ Inventory: **Cottage → Room** (capacity = beds). Booking is **per bed** (share
 **Stay model (datetime + cleaning buffer):**
 - Check-in / check-out are **TIMESTAMPTZ** (Asia/Tashkent wall clock). Defaults: check-in **14:00**, check-out **12:00** (`CHECK_IN_TIME` / `CHECK_OUT_TIME`).
 - Guest stay is half-open `[check_in, check_out)`. After every checkout the **released beds** stay blocked for `CLEANING_BUFFER_MINUTES` (default **60**) — other guests still in the room are unaffected.
-- Admin can lock a whole room for a datetime range (`room_locks`). Overbooking is blocked by row locks + interval-sweep occupancy checks in a transaction.
+- Admin can lock a whole room for a datetime range (`room_locks`) and open it again. A lock made for a booking disappears when that booking is cancelled, expires or is checked out. Overbooking is blocked by row locks + interval-sweep occupancy checks in a transaction.
 
 **Transfer / upgrade / extend (admin-only, TRANSFER.md):**
 - **Upgrade** — move to a higher class mid-stay or before arrival; guest pays the price difference for remaining nights (editable surcharge). Stay splits into segments A (old room/price) + B (new room/price).
 - **Transfer (same class)** — move to another room of the same category; no surcharge.
-- **Extend** — later check-out in the same room; if blocked, API returns same-class transfer offers (`EXTEND_BLOCKED`).
+- **Extend** — later check-out; a group booking is extended in all its rooms at once. If one room is taken, API returns same-class transfer offers for its guests (`EXTEND_BLOCKED`); if several are taken, their guests have to be moved first (409).
 - Transfer-out frees old beds **without** the 1h cleaning buffer, but Telegram notifies cleaners (room + freed beds only).
 - Telegram: owner/admin/manager get before→after (room, dates, surcharge); cleaners only on transfer-out.
+
+**Booking rules worth knowing:**
+- Staff may place up to **2 guests over capacity**, only in a room with no other guests at that time. The public site never offers extra places.
+- Editing dates, guests or rooms recalculates the changed rooms at the current category prices, unless staff type their own total. Untouched bookings keep their stored amounts.
+- Marking a deposit as paid records a payment for the missing part, so it counts as revenue.
+- A site request holds its places for `REQUEST_HOLD_HOURS`. Once any payment is recorded, it is no longer cancelled automatically.
+- `GET /api/v1/bookings/by-code/:code` works without login, so it returns no name, phone or notes.
+- Rate limits are counted per visitor; for the public site the address comes from Netlify's `x-nf-client-connection-ip` header.
 
 ---
 
@@ -69,7 +77,7 @@ npm run dev            # http://localhost:5174
 ```bash
 cd api
 npm run test:unit      # unit specs (occupancy sweep, datetime, payments, telegram, transfer-math, …)
-npm run test:e2e       # concurrency gate (incl. transfer race) + happy-path e2e (needs DB up + seeded)
+npm run test:e2e       # concurrency gate (incl. transfer race), booking rules + happy-path e2e (needs DB up + seeded)
 npm run test:gate      # unit + e2e
 ```
 
@@ -147,7 +155,7 @@ docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml exec api npx prisma db seed
 ```
 
-Sanity: 6 cottages, 41 rooms (18 lux / 23 standart). Prices: lux **800 000** / standart **600 000** UZS per bed per night.
+Sanity: 6 cottages, 41 rooms (18 lux / 23 standart). Prices: lux **1 200 000** / standart **800 000** UZS per adult per night.
 
 ### 5. Verify
 

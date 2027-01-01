@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   auditApi,
   availabilityApi,
   bookingsApi,
+  inventoryApi,
   roomLocksApi,
 } from '../api/adminApi';
 import { getErrorMessage } from '../api/client';
@@ -12,6 +13,8 @@ import type {
   AuditEntry,
   AvailableRoom,
   Booking,
+  Category,
+  ManualPaymentMethod,
   RoomLock,
 } from '../api/types';
 import { DateField } from '../components/DateField';
@@ -32,6 +35,18 @@ import {
   TextArea,
 } from '../components/ui';
 import {
+  activeRooms,
+  groupIntoLines,
+  moveLine,
+  planRooms,
+  sameStay,
+  stayOf,
+  staysOverlap,
+  sumGuests,
+  withCurrentRoom,
+  type Stay,
+} from '../lib/booking-rooms';
+import {
   calendarNights,
   calcAgeTotal,
   calcDeposit,
@@ -46,6 +61,7 @@ import {
   unformatMoneyInput,
   nightsBetween,
   occupyingBeds,
+  type GuestCounts,
 } from '../lib/format';
 import { formatGuestName, splitGuestName } from '../lib/guest-name';
 import {
@@ -67,14 +83,14 @@ function segmentLetter(index: number): string {
 
 const ADJUSTMENT_OPS = new Set(['upgrade', 'transfer', 'downgrade', 'extend']);
 
-const MANUAL_PAYMENT_METHODS = [
+const MANUAL_PAYMENT_METHODS: readonly ManualPaymentMethod[] = [
   'cash',
   'card',
   'transfer',
   'terminal',
-] as const;
+];
 
-type ManualPaymentMethod = (typeof MANUAL_PAYMENT_METHODS)[number];
+const GUEST_FIELDS = ['adults', 'children', 'infants'] as const;
 
 function liveRemaining(totalStr: string, paidStr: string): number {
   const total = Number(totalStr);
@@ -105,7 +121,8 @@ export function BookingDetailPage() {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [rooms, setRooms] = useState<AvailableRoom[]>([]);
+  const [rooms, setRooms] = useState<AvailableRoom[] | null>(null);
+  const [categories, setCategories] = useState<Category[]>([]);
   const [depositByCategory, setDepositByCategory] = useState<
     Record<string, number>
   >({});
@@ -113,15 +130,12 @@ export function BookingDetailPage() {
   const [cashAmount, setCashAmount] = useState('');
   const [paymentMethod, setPaymentMethod] =
     useState<ManualPaymentMethod>('cash');
+  const [depositMethod, setDepositMethod] =
+    useState<ManualPaymentMethod>('cash');
   const [locks, setLocks] = useState<RoomLock[]>([]);
   const [lockReason, setLockReason] = useState('');
-  /** Snapshot of adults|children|infants|dates|times|roomId from last load. */
-  const inventoryBaseline = useRef('');
-  /** Shown when a bargained total was wiped by guests/dates/room change. */
-  const [priceResetNotice, setPriceResetNotice] = useState<{
-    from: string;
-    to: string;
-  } | null>(null);
+  /** Total typed by staff; null = as saved or, after a change, by the price list. */
+  const [typedTotal, setTypedTotal] = useState<string | null>(null);
   const [transferOpen, setTransferOpen] = useState(false);
   const [transferBookingRoomId, setTransferBookingRoomId] = useState('');
   const [extendOpen, setExtendOpen] = useState(false);
@@ -130,6 +144,10 @@ export function BookingDetailPage() {
   const [segmentCandidates, setSegmentCandidates] = useState<
     Record<string, AvailableRoom[]>
   >({});
+  /** Group booking: guests typed per party, keyed by the party's first room row. */
+  const [partyGuests, setPartyGuests] = useState<Record<string, GuestCounts>>(
+    {},
+  );
 
   const [form, setForm] = useState({
     guestName: '',
@@ -143,7 +161,6 @@ export function BookingDetailPage() {
     children: 0,
     infants: 0,
     notes: '',
-    totalAmount: '',
   });
 
   const datesValid = isValidDateRange(
@@ -156,24 +173,26 @@ export function BookingDetailPage() {
   async function load() {
     const { data } = await bookingsApi.get(id);
     const rooms = Array.isArray(data.rooms) ? data.rooms : [];
-    const activeRooms = [...rooms]
-      .filter((r) => r.isActive)
-      .sort((a, b) => (a.segmentIndex ?? 0) - (b.segmentIndex ?? 0));
-    const primary = activeRooms[activeRooms.length - 1] ?? rooms[0];
+    const active = activeRooms(data);
+    const primary = active[active.length - 1] ?? rooms[0];
     const roomId = primary?.roomId ?? '';
-    const initialSegmentRooms: Record<string, string> = {};
-    for (const seg of activeRooms) {
-      const sId = seg.bookingRoomId || (seg as any).id;
-      if (sId) initialSegmentRooms[sId] = seg.roomId;
-    }
-    setSegmentRooms(initialSegmentRooms);
+    setSegmentRooms(
+      Object.fromEntries(active.map((r) => [r.bookingRoomId, r.roomId])),
+    );
+    setPartyGuests(
+      Object.fromEntries(
+        active.map(({ bookingRoomId, adults, children, infants }) => [
+          bookingRoomId,
+          { adults, children, infants },
+        ]),
+      ),
+    );
     const adults = data.adults ?? primary?.bedsBooked ?? data.bedsTotal;
     const children = data.children ?? 0;
     const infants = data.infants ?? 0;
     const checkInTime = data.checkInTime || DEFAULT_CHECK_IN_TIME;
     const checkOutTime = data.checkOutTime || DEFAULT_CHECK_OUT_TIME;
-    inventoryBaseline.current = `${adults}|${children}|${infants}|${data.checkIn}|${data.checkOut}|${checkInTime}|${checkOutTime}|${roomId}`;
-    setPriceResetNotice(null);
+    setTypedTotal(null);
     setBooking({ ...data, rooms });
     setForm({
       guestName: formatGuestName(
@@ -190,7 +209,6 @@ export function BookingDetailPage() {
       children,
       infants,
       notes: data.notes ?? '',
-      totalAmount: formatMoneyInput(data.totalAmount),
     });
     setCashAmount(formatMoneyInput(data.remainingAmount));
   }
@@ -205,13 +223,23 @@ export function BookingDetailPage() {
     setAuditEntries(data);
   }
 
+  /** Statuses, amounts and payments from the server; typed changes stay in the form. */
+  async function refreshBooking() {
+    const { data } = await bookingsApi.get(id);
+    setBooking(data);
+    setCashAmount(formatMoneyInput(data.remainingAmount));
+  }
+
+  /** Closures of the current room and those made for this booking in any room. */
   async function loadLocks(roomId?: string) {
-    if (!roomId) {
-      setLocks([]);
-      return;
-    }
-    const { data } = await roomLocksApi.list({ roomId });
-    setLocks(data);
+    const lists = await Promise.all([
+      roomLocksApi.list({ bookingId: id }),
+      ...(roomId ? [roomLocksApi.list({ roomId })] : []),
+    ]);
+    const byId = new Map(
+      lists.flatMap(({ data }) => data.map((l) => [l.id, l] as const)),
+    );
+    setLocks([...byId.values()]);
   }
 
   useEffect(() => {
@@ -233,28 +261,57 @@ export function BookingDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
-  const activeSegments = useMemo(() => {
-    if (!booking) return [];
-    const rooms = Array.isArray(booking.rooms) ? booking.rooms : [];
-    return [...rooms]
-      .filter((r) => r.isActive)
-      .sort((a, b) => (a.segmentIndex ?? 0) - (b.segmentIndex ?? 0));
-  }, [booking]);
+  useEffect(() => {
+    inventoryApi
+      .categories()
+      .then((res) => setCategories(res.data))
+      .catch((err: unknown) => setError(getErrorMessage(err)));
+  }, []);
 
+  const activeSegments = useMemo(
+    () => (booking ? activeRooms(booking) : []),
+    [booking],
+  );
   const multiSegment = activeSegments.length > 1;
+  const lines = useMemo(() => groupIntoLines(activeSegments), [activeSegments]);
+  /** Several parties with their own rooms — not one party that was moved. */
+  const isGroup = lines.length > 1;
+
+  const formStay = useMemo<Stay>(
+    () => ({
+      checkIn: form.checkIn,
+      checkInTime: form.checkInTime,
+      checkOut: form.checkOut,
+      checkOutTime: form.checkOutTime,
+    }),
+    [form.checkIn, form.checkInTime, form.checkOut, form.checkOutTime],
+  );
+
+  /** Dates every room of the booking gets with the dates typed in the form. */
+  const segmentStays = useMemo(() => {
+    const stays = new Map<string, Stay>();
+    if (!booking || !datesValid) return stays;
+    for (const line of lines) {
+      moveLine(line.map(stayOf), stayOf(booking), formStay).forEach(
+        (stay, index) => stays.set(line[index]!.bookingRoomId, stay),
+      );
+    }
+    return stays;
+  }, [booking, lines, formStay, datesValid]);
 
   const canTransferExtend =
     !!booking && TRANSFER_EXTEND_STATUSES.has(booking.status);
 
+  const currentRoomId =
+    activeSegments[activeSegments.length - 1]?.roomId ??
+    booking?.rooms?.[0]?.roomId;
+
   useEffect(() => {
-    const roomId =
-      activeSegments[activeSegments.length - 1]?.roomId ??
-      booking?.rooms?.[0]?.roomId;
-    if (!roomId) return;
+    if (!currentRoomId) return;
     let cancelled = false;
     (async () => {
       try {
-        await loadLocks(roomId);
+        await loadLocks(currentRoomId);
       } catch {
         if (!cancelled) setLocks([]);
       }
@@ -262,217 +319,48 @@ export function BookingDetailPage() {
     return () => {
       cancelled = true;
     };
-  }, [
-    activeSegments[activeSegments.length - 1]?.roomId,
-    booking?.id,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentRoomId, booking?.id]);
 
   useEffect(() => {
-    if (activeSegments.length <= 1) return;
-    if (!datesValid) return;
+    if (!multiSegment) return;
     let cancelled = false;
     (async () => {
-      try {
-        const uniqueRanges = new Map<
-          string,
-          {
-            checkIn: string;
-            checkOut: string;
-            checkInTime: string;
-            checkOutTime: string;
-          }
-        >();
-        for (const seg of activeSegments) {
-          let sIn = seg.checkIn || form.checkIn;
-          let sOut = seg.checkOut || form.checkOut;
-          let sInTime = seg.checkInTime || form.checkInTime;
-          let sOutTime = seg.checkOutTime || form.checkOutTime;
-
-          if (
-            booking &&
-            (form.checkIn !== booking.checkIn ||
-              form.checkOut !== booking.checkOut ||
-              form.checkInTime !== booking.checkInTime ||
-              form.checkOutTime !== booking.checkOutTime)
-          ) {
-            const coversWholeStay =
-              seg.checkIn === booking.checkIn &&
-              seg.checkOut === booking.checkOut;
-            if (coversWholeStay || activeSegments.length === 1) {
-              sIn = form.checkIn;
-              sOut = form.checkOut;
-              sInTime = form.checkInTime;
-              sOutTime = form.checkOutTime;
-            } else {
-              const d1 = new Date(booking.checkIn).getTime();
-              const d2 = new Date(form.checkIn).getTime();
-              const deltaMs = d2 - d1;
-              if (
-                booking.checkIn &&
-                booking.checkOut &&
-                form.checkIn &&
-                form.checkOut
-              ) {
-                const origNights = Math.round(
-                  (new Date(booking.checkOut).getTime() -
-                    new Date(booking.checkIn).getTime()) /
-                    86400000,
-                );
-                const newNights = Math.round(
-                  (new Date(form.checkOut).getTime() -
-                    new Date(form.checkIn).getTime()) /
-                    86400000,
-                );
-                if (origNights === newNights && seg.checkIn && seg.checkOut) {
-                  const segInDate = new Date(
-                    new Date(seg.checkIn).getTime() + deltaMs,
-                  );
-                  const segOutDate = new Date(
-                    new Date(seg.checkOut).getTime() + deltaMs,
-                  );
-                  sIn = segInDate.toISOString().slice(0, 10);
-                  sOut = segOutDate.toISOString().slice(0, 10);
-                } else {
-                  if (seg.checkIn === booking.checkIn) sIn = form.checkIn;
-                  if (seg.checkOut === booking.checkOut) sOut = form.checkOut;
-                }
-              }
-            }
-          }
-
-          if (!sIn || !sOut || !isValidDateRange(sIn, sOut, sInTime, sOutTime)) {
-            continue;
-          }
-          const key = `${sIn}|${sOut}|${sInTime}|${sOutTime}`;
-          if (!uniqueRanges.has(key)) {
-            uniqueRanges.set(key, {
-              checkIn: sIn,
-              checkOut: sOut,
-              checkInTime: sInTime,
-              checkOutTime: sOutTime,
-            });
-          }
-        }
-
-        const rangeResults = new Map<string, AvailableRoom[]>();
-        await Promise.all(
-          Array.from(uniqueRanges.entries()).map(async ([key, r]) => {
-            try {
-              const { data } = await availabilityApi.admin(
-                r.checkIn,
-                r.checkOut,
-                {
-                  excludeBookingId: id || undefined,
-                  checkInTime: r.checkInTime,
-                  checkOutTime: r.checkOutTime,
-                },
-              );
-              const list = data.categories.flatMap((c) => c.availableRooms ?? []);
-              rangeResults.set(key, list);
-            } catch {
-              rangeResults.set(key, []);
-            }
-          }),
-        );
-
-        if (!cancelled) {
-          const candMap: Record<string, AvailableRoom[]> = {};
-          for (const seg of activeSegments) {
-            const sId = seg.bookingRoomId || (seg as any).id;
-            let sIn = seg.checkIn || form.checkIn;
-            let sOut = seg.checkOut || form.checkOut;
-            let sInTime = seg.checkInTime || form.checkInTime;
-            let sOutTime = seg.checkOutTime || form.checkOutTime;
-
-            if (
-              booking &&
-              (form.checkIn !== booking.checkIn ||
-                form.checkOut !== booking.checkOut ||
-                form.checkInTime !== booking.checkInTime ||
-                form.checkOutTime !== booking.checkOutTime)
-            ) {
-              const coversWholeStay =
-                seg.checkIn === booking.checkIn &&
-                seg.checkOut === booking.checkOut;
-              if (coversWholeStay || activeSegments.length === 1) {
-                sIn = form.checkIn;
-                sOut = form.checkOut;
-                sInTime = form.checkInTime;
-                sOutTime = form.checkOutTime;
-              } else {
-                const d1 = new Date(booking.checkIn).getTime();
-                const d2 = new Date(form.checkIn).getTime();
-                const deltaMs = d2 - d1;
-                if (
-                  booking.checkIn &&
-                  booking.checkOut &&
-                  form.checkIn &&
-                  form.checkOut
-                ) {
-                  const origNights = Math.round(
-                    (new Date(booking.checkOut).getTime() -
-                      new Date(booking.checkIn).getTime()) /
-                      86400000,
-                  );
-                  const newNights = Math.round(
-                    (new Date(form.checkOut).getTime() -
-                      new Date(form.checkIn).getTime()) /
-                      86400000,
-                  );
-                  if (origNights === newNights && seg.checkIn && seg.checkOut) {
-                    const segInDate = new Date(
-                      new Date(seg.checkIn).getTime() + deltaMs,
-                    );
-                    const segOutDate = new Date(
-                      new Date(seg.checkOut).getTime() + deltaMs,
-                    );
-                    sIn = segInDate.toISOString().slice(0, 10);
-                    sOut = segOutDate.toISOString().slice(0, 10);
-                  } else {
-                    if (seg.checkIn === booking.checkIn) sIn = form.checkIn;
-                    if (seg.checkOut === booking.checkOut) sOut = form.checkOut;
-                  }
-                }
-              }
-            }
-
-            const key = `${sIn}|${sOut}|${sInTime}|${sOutTime}`;
-            const baseList = [...(rangeResults.get(key) ?? [])];
-            if (!baseList.some((r) => r.id === seg.roomId)) {
-              baseList.unshift({
-                id: seg.roomId,
-                number: seg.number,
-                capacity: seg.capacity,
-                remainingBeds: seg.capacity,
-                categoryCode: seg.categoryCode,
-                cottageId: seg.cottageId ?? '',
-                cottageName: seg.cottageName,
-                pricePerNight: '0',
-              });
-            }
-            candMap[sId] = baseList;
-          }
-          setSegmentCandidates(candMap);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          console.error('Failed to load segment availability', err);
-        }
-      }
+      const loaded = new Map<string, Promise<AvailableRoom[]>>();
+      const freeRooms = ({
+        checkIn,
+        checkOut,
+        checkInTime,
+        checkOutTime,
+      }: Stay): Promise<AvailableRoom[]> => {
+        const key = [checkIn, checkInTime, checkOut, checkOutTime].join('|');
+        const known = loaded.get(key);
+        if (known) return known;
+        const request = availabilityApi
+          .admin(checkIn, checkOut, {
+            excludeBookingId: id || undefined,
+            checkInTime,
+            checkOutTime,
+          })
+          .then(({ data }) =>
+            data.categories.flatMap((c) => c.availableRooms ?? []),
+          )
+          .catch(() => []);
+        loaded.set(key, request);
+        return request;
+      };
+      const lists = await Promise.all(
+        [...segmentStays].map(
+          async ([segmentId, stay]) =>
+            [segmentId, await freeRooms(stay)] as const,
+        ),
+      );
+      if (!cancelled) setSegmentCandidates(Object.fromEntries(lists));
     })();
     return () => {
       cancelled = true;
     };
-  }, [
-    activeSegments,
-    form.checkIn,
-    form.checkOut,
-    form.checkInTime,
-    form.checkOutTime,
-    datesValid,
-    id,
-    booking,
-  ]);
+  }, [id, multiSegment, segmentStays]);
 
   useEffect(() => {
     if (!datesValid) return;
@@ -498,23 +386,6 @@ export function BookingDetailPage() {
           if (typeof data.cleaningBufferMinutes === 'number') {
             setBufferMinutes(data.cleaningBufferMinutes);
           }
-          const current =
-            activeSegments[activeSegments.length - 1] ?? booking?.rooms?.[0];
-          if (
-            current &&
-            !list.some((r) => r.id === current.roomId)
-          ) {
-            list.unshift({
-              id: current.roomId,
-              number: current.number,
-              capacity: current.capacity,
-              remainingBeds: current.capacity,
-              categoryCode: current.categoryCode,
-              cottageId: current.cottageId ?? '',
-              cottageName: current.cottageName,
-              pricePerNight: '0',
-            });
-          }
           setRooms(list);
           setError('');
         }
@@ -534,12 +405,18 @@ export function BookingDetailPage() {
     form.checkInTime,
     form.checkOutTime,
     datesValid,
-    booking,
     id,
-    activeSegments,
   ]);
 
-  const selected = rooms.find((r) => r.id === form.roomId);
+  const roomOptions = useMemo(() => {
+    if (!rooms) return [];
+    const current =
+      activeSegments[activeSegments.length - 1] ?? booking?.rooms?.[0];
+    const category = categories.find((c) => c.code === current?.categoryCode);
+    return withCurrentRoom(rooms, current, category);
+  }, [rooms, activeSegments, booking, categories]);
+
+  const selected = roomOptions.find((r) => r.id === form.roomId);
   const nights = nightsBetween(form.checkIn, form.checkOut);
   const bufferUntil = form.checkOut
     ? cleaningBlockedUntil(
@@ -581,36 +458,103 @@ export function BookingDetailPage() {
     depositByCategory,
   ]);
 
-  // On guests / dates / times / room change: always reset bargained total to auto-calc.
-  useEffect(() => {
-    if (!calculated) return;
-    if (activeSegments.length > 1) return;
-    const key = `${form.adults}|${form.children}|${form.infants}|${form.checkIn}|${form.checkOut}|${form.checkInTime}|${form.checkOutTime}|${form.roomId}`;
-    if (key === inventoryBaseline.current) return;
-    const nextFormatted = formatMoneyInput(calculated.total);
-    const prevRaw = unformatMoneyInput(form.totalAmount);
-    if (prevRaw === unformatMoneyInput(String(calculated.total))) return;
-    setPriceResetNotice({ from: form.totalAmount, to: nextFormatted });
-    setForm((f) => ({ ...f, totalAmount: nextFormatted }));
+  /** Price of a booking with several rooms; rooms that did not change keep theirs. */
+  const roomsPlan = useMemo(() => {
+    if (!booking || !multiSegment || !datesValid || form.adults < 1) return null;
+    const totals = {
+      adults: form.adults,
+      children: form.children,
+      infants: form.infants,
+    };
+    return planRooms({
+      lines,
+      guests: lines.map((line) =>
+        isGroup ? (partyGuests[line[0]!.bookingRoomId] ?? totals) : totals,
+      ),
+      from: stayOf(booking),
+      to: formStay,
+      targetOf: (room) => {
+        const roomId = segmentRooms[room.bookingRoomId] ?? room.roomId;
+        const target = segmentCandidates[room.bookingRoomId]?.find(
+          (r) => r.id === roomId,
+        );
+        const code = target?.categoryCode ?? room.categoryCode;
+        return {
+          number: target?.number ?? room.number,
+          category: categories.find((c) => c.code === code),
+        };
+      },
+    });
   }, [
+    booking,
+    multiSegment,
+    isGroup,
+    datesValid,
+    lines,
+    partyGuests,
     form.adults,
     form.children,
     form.infants,
-    form.checkIn,
-    form.checkOut,
-    form.checkInTime,
-    form.checkOutTime,
-    form.roomId,
-    calculated?.total,
-    activeSegments.length,
+    formStay,
+    segmentRooms,
+    segmentCandidates,
+    categories,
   ]);
+
+  const guestsDiffer = (a: GuestCounts, b: GuestCounts) =>
+    GUEST_FIELDS.some((field) => a[field] !== b[field]);
+  /** Anything in the form that the price depends on differs from the saved booking. */
+  const inventoryChanged =
+    booking !== null &&
+    activeSegments.length > 0 &&
+    (!sameStay(formStay, stayOf(booking)) ||
+      guestsDiffer(form, booking) ||
+      (multiSegment
+        ? lines.some((line) =>
+            line.some(
+              (room) =>
+                segmentRooms[room.bookingRoomId] !== room.roomId ||
+                (isGroup &&
+                  guestsDiffer(
+                    partyGuests[line[0]!.bookingRoomId] ?? room,
+                    room,
+                  )),
+            ),
+          )
+        : form.roomId !== currentRoomId));
+
+  // On guests / dates / times / room change: always drop the bargained total.
+  const inventoryKey = JSON.stringify([
+    formStay,
+    form.roomId,
+    form.adults,
+    form.children,
+    form.infants,
+    segmentRooms,
+    partyGuests,
+  ]);
+  useEffect(() => setTypedTotal(null), [inventoryKey]);
+
+  /** New price by the price list; null while the saved total still applies. */
+  let autoTotal: number | null = null;
+  if (inventoryChanged) {
+    autoTotal = multiSegment
+      ? roomsPlan?.repriced
+        ? roomsPlan.total
+        : null
+      : (calculated?.total ?? null);
+  }
+  const savedTotal = formatMoneyInput(booking?.totalAmount);
+  const shownTotal =
+    typedTotal ?? (autoTotal === null ? savedTotal : formatMoneyInput(autoTotal));
+  const totalWasReset = typedTotal === null && shownTotal !== savedTotal;
 
   const previewRemaining = useMemo(() => {
     if (!booking) return null;
-    const rem = liveRemaining(unformatMoneyInput(form.totalAmount), booking.paidAmount);
+    const rem = liveRemaining(unformatMoneyInput(shownTotal), booking.paidAmount);
     if (!Number.isFinite(rem)) return null;
     return rem;
-  }, [booking, form.totalAmount]);
+  }, [booking, shownTotal]);
 
   const roomAlreadyLocked = useMemo(() => {
     if (!form.roomId || !form.checkIn || !form.checkOut) return false;
@@ -621,6 +565,22 @@ export function BookingDetailPage() {
         l.checkOut > form.checkIn,
     );
   }, [locks, form.roomId, form.checkIn, form.checkOut]);
+
+  function onPartyGuestsChange(
+    firstRoomId: string,
+    field: (typeof GUEST_FIELDS)[number],
+    value: number,
+  ) {
+    const next = {
+      ...partyGuests,
+      [firstRoomId]: { ...partyGuests[firstRoomId]!, [field]: value },
+    };
+    setPartyGuests(next);
+    setForm((f) => ({
+      ...f,
+      ...sumGuests(lines.map((line) => next[line[0]!.bookingRoomId]!)),
+    }));
+  }
 
   async function onSave(e: FormEvent) {
     e.preventDefault();
@@ -650,54 +610,28 @@ export function BookingDetailPage() {
         children: form.children,
         infants: form.infants,
         notes: form.notes,
-        totalAmount: unformatMoneyInput(form.totalAmount),
       };
+      // After a change the server sets the price, unless staff typed their own total.
+      if (typedTotal !== null || !inventoryChanged) {
+        payload.totalAmount = unformatMoneyInput(shownTotal);
+      }
 
       if (multiSegment) {
-        payload.segmentRooms = activeSegments.map((s) => {
-          const sId = s.bookingRoomId || (s as any).id;
-          return {
-            bookingRoomId: sId,
-            roomId: segmentRooms[sId] ?? s.roomId,
-          };
+        payload.segmentRooms = lines.flatMap((line) => {
+          const guests = isGroup ? partyGuests[line[0]!.bookingRoomId] : {};
+          return line.map((room) => ({
+            bookingRoomId: room.bookingRoomId,
+            roomId: segmentRooms[room.bookingRoomId] ?? room.roomId,
+            ...guests,
+          }));
         });
       } else {
         payload.roomId = form.roomId;
       }
 
-      const { data } = await bookingsApi.update(id, payload);
-      setBooking(data);
-      const activeRooms = (data.rooms ?? [])
-        .filter((r: any) => r.isActive)
-        .sort((a: any, b: any) => (a.segmentIndex ?? 0) - (b.segmentIndex ?? 0));
-      const primary = activeRooms[activeRooms.length - 1] ?? data.rooms?.[0];
-      const roomId = primary?.roomId ?? form.roomId;
-      const adults = data.adults ?? form.adults;
-      const children = data.children ?? form.children;
-      const infants = data.infants ?? form.infants;
-      const checkInTime = data.checkInTime || form.checkInTime;
-      const checkOutTime = data.checkOutTime || form.checkOutTime;
-      inventoryBaseline.current = `${adults}|${children}|${infants}|${data.checkIn}|${data.checkOut}|${checkInTime}|${checkOutTime}|${roomId}`;
-      setPriceResetNotice(null);
-      const updatedMap: Record<string, string> = {};
-      for (const s of activeRooms) {
-        const sId = s.bookingRoomId || (s as any).id;
-        if (sId) updatedMap[sId] = s.roomId;
-      }
-      setSegmentRooms(updatedMap);
-      setForm((f) => ({
-        ...f,
-        checkIn: data.checkIn,
-        checkOut: data.checkOut,
-        checkInTime,
-        checkOutTime,
-        roomId,
-        adults,
-        children,
-        infants,
-        totalAmount: formatMoneyInput(data.totalAmount),
-      }));
-      setCashAmount(formatMoneyInput(data.remainingAmount));
+      await bookingsApi.update(id, payload);
+      await load();
+      void loadAudit().catch(() => setAuditEntries([]));
       setMessage(t('common.saved'));
     } catch (err) {
       setError(getErrorMessage(err));
@@ -714,8 +648,14 @@ export function BookingDetailPage() {
     setError('');
     setMessage('');
     try {
-      const { data } = await bookingsApi.transition(id, status);
-      setBooking(data);
+      await bookingsApi.transition(
+        id,
+        status,
+        status === 'deposit_paid' ? depositMethod : undefined,
+      );
+      await refreshBooking();
+      void loadLocks(form.roomId).catch(() => setLocks([]));
+      void loadAudit().catch(() => setAuditEntries([]));
       setMessage(
         t('bookingDetail.statusChanged', {
           action: statusActionLabel(status),
@@ -740,6 +680,7 @@ export function BookingDetailPage() {
       );
       await load();
       setCashAmount('');
+      void loadAudit().catch(() => setAuditEntries([]));
       setMessage(t('bookingDetail.cashRecorded'));
     } catch (err) {
       setError(getErrorMessage(err));
@@ -778,6 +719,23 @@ export function BookingDetailPage() {
     }
   }
 
+  async function onOpenRoom(lock: RoomLock) {
+    const room = lock.roomNumber;
+    if (!confirm(t('bookingDetail.confirmOpenRoom', { room }))) return;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await roomLocksApi.remove(lock.id);
+      await loadLocks(form.roomId);
+      setMessage(t('bookingDetail.roomOpened', { room }));
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (!booking && !error) {
     return <div className="text-[var(--muted)]">{t('common.loading')}</div>;
   }
@@ -792,8 +750,14 @@ export function BookingDetailPage() {
     debt > 0 &&
     (booking?.allowedTransitions ?? []).includes('checked_out');
 
+  const missingDeposit = booking
+    ? Math.min(Number(booking.depositAmount), Number(booking.totalAmount)) -
+      Number(booking.paidAmount)
+    : 0;
+
   const relevantLocks = locks.filter(
     (l) =>
+      l.bookingId === id ||
       !form.checkIn ||
       !form.checkOut ||
       (l.checkIn < form.checkOut && l.checkOut > form.checkIn),
@@ -1005,6 +969,7 @@ export function BookingDetailPage() {
                 type="number"
                 min={1}
                 value={form.adults}
+                disabled={isGroup}
                 onChange={(e) =>
                   setForm((f) => ({ ...f, adults: Number(e.target.value) }))
                 }
@@ -1015,6 +980,7 @@ export function BookingDetailPage() {
                 type="number"
                 min={0}
                 value={form.children}
+                disabled={isGroup}
                 onChange={(e) =>
                   setForm((f) => ({ ...f, children: Number(e.target.value) }))
                 }
@@ -1025,6 +991,7 @@ export function BookingDetailPage() {
                 type="number"
                 min={0}
                 value={form.infants}
+                disabled={isGroup}
                 onChange={(e) =>
                   setForm((f) => ({ ...f, infants: Number(e.target.value) }))
                 }
@@ -1034,6 +1001,7 @@ export function BookingDetailPage() {
               {t('common.guestAgeHint', {
                 beds: occupyingBeds(form.adults, form.children),
               })}
+              {isGroup ? ` ${t('bookingDetail.groupGuestsHint')}` : ''}
             </p>
             <Field label={t('common.checkIn')}>
               <div className="grid grid-cols-[1fr_auto] gap-2">
@@ -1093,7 +1061,7 @@ export function BookingDetailPage() {
                   }
                   required
                 >
-                  {rooms.map((r) => (
+                  {roomOptions.map((r) => (
                     <option key={r.id} value={r.id}>
                       {t('bookingDetail.roomOption', {
                         number: r.number,
@@ -1129,89 +1097,117 @@ export function BookingDetailPage() {
                 </div>
 
                 <div className="grid gap-2.5 sm:grid-cols-2 pt-1">
-                  {activeSegments.map((seg, idx) => {
-                    const segId = seg.bookingRoomId || (seg as any).id;
-                    const currentRoomId = segmentRooms[segId] ?? seg.roomId;
-                    const letter = segmentLetter(seg.segmentIndex ?? idx);
-                    const segCandidateRooms =
-                      segmentCandidates[segId] ?? rooms;
-                    const nights = calendarNights(
-                      seg.checkIn ?? booking!.checkIn,
-                      seg.checkOut ?? booking!.checkOut,
-                    );
-                    return (
-                      <div
-                        key={segId}
-                        className="rounded-md border border-stone-200 bg-white p-2.5 shadow-sm space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-semibold text-stone-800">
-                            Сегмент {letter}: №{seg.number} ({seg.categoryCode})
-                          </span>
-                          <span className="text-[var(--muted)]">
-                            {nights} {t('common.nights', { count: nights })}{' '}
-                            · {seg.bedsBooked} взр.
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-[var(--muted)]">
-                          {formatDate(seg.checkIn ?? booking!.checkIn)}{' '}
-                          {seg.checkInTime || booking!.checkInTime} →{' '}
-                          {formatDate(seg.checkOut ?? booking!.checkOut)}{' '}
-                          {seg.checkOutTime || booking!.checkOutTime}
-                        </div>
-                        <Select
-                          value={currentRoomId}
-                          onChange={(e) => {
-                            const newRid = e.target.value;
-                            setSegmentRooms((prev) => ({
-                              ...prev,
-                              [segId]: newRid,
-                            }));
-                          }}
-                          required
+                  {lines.flatMap((line) =>
+                    line.map((seg, indexInLine) => {
+                      const segId = seg.bookingRoomId;
+                      const stay = segmentStays.get(segId) ?? stayOf(seg);
+                      const guests = isGroup
+                        ? (partyGuests[line[0]!.bookingRoomId] ?? seg)
+                        : form;
+                      const options = withCurrentRoom(
+                        segmentCandidates[segId] ?? [],
+                        seg,
+                        categories.find((c) => c.code === seg.categoryCode),
+                      );
+                      return (
+                        <div
+                          key={segId}
+                          className="rounded-md border border-stone-200 bg-white p-2.5 shadow-sm space-y-1.5"
                         >
-                          {segCandidateRooms.map((r) => {
-                            const isTakenInOther = activeSegments.some(
-                              (other) => {
-                                const oId =
-                                  other.bookingRoomId || (other as any).id;
-                                if (oId === segId) return false;
-                                const otherRid =
-                                  segmentRooms[oId] ?? other.roomId;
-                                if (otherRid !== r.id) return false;
-                                const oIn =
-                                  other.checkIn ?? booking!.checkIn;
-                                const oOut =
-                                  other.checkOut ?? booking!.checkOut;
-                                const sIn = seg.checkIn ?? booking!.checkIn;
-                                const sOut =
-                                  seg.checkOut ?? booking!.checkOut;
-                                return oIn < sOut && oOut > sIn;
-                              },
-                            );
-                            return (
-                              <option
-                                key={r.id}
-                                value={r.id}
-                                disabled={isTakenInOther}
-                              >
-                                {t('bookingDetail.roomOption', {
-                                  number: r.number,
-                                  cottage: r.cottageName,
-                                  remaining: r.remainingBeds,
-                                  capacity: r.capacity,
-                                  category: r.categoryCode,
-                                })}
-                                {isTakenInOther
-                                  ? ` ${t('bookingDetail.alreadySelectedInOther', { defaultValue: '(выбран в другом)' })}`
-                                  : ''}
-                              </option>
-                            );
-                          })}
-                        </Select>
-                      </div>
-                    );
-                  })}
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-stone-800">
+                              {t('bookingDetail.segmentHeading', {
+                                letter: segmentLetter(seg.segmentIndex ?? 0),
+                                room: seg.number,
+                                category: seg.categoryCode,
+                              })}
+                            </span>
+                            <span className="text-[var(--muted)]">
+                              {t('bookingDetail.segmentGuests', {
+                                beds: occupyingBeds(
+                                  guests.adults,
+                                  guests.children,
+                                ),
+                              })}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[var(--muted)]">
+                            {t('bookingDetail.segmentDates', {
+                              checkIn: `${formatDate(stay.checkIn)} ${stay.checkInTime}`,
+                              checkOut: `${formatDate(stay.checkOut)} ${stay.checkOutTime}`,
+                              nights: calendarNights(
+                                stay.checkIn,
+                                stay.checkOut,
+                              ),
+                            })}
+                          </div>
+                          <Select
+                            value={segmentRooms[segId] ?? seg.roomId}
+                            onChange={(e) => {
+                              const newRid = e.target.value;
+                              setSegmentRooms((prev) => ({
+                                ...prev,
+                                [segId]: newRid,
+                              }));
+                            }}
+                            required
+                          >
+                            {options.map((r) => {
+                              const isTakenInOther = activeSegments.some(
+                                (other) =>
+                                  other.bookingRoomId !== segId &&
+                                  (segmentRooms[other.bookingRoomId] ??
+                                    other.roomId) === r.id &&
+                                  staysOverlap(
+                                    segmentStays.get(other.bookingRoomId) ??
+                                      stayOf(other),
+                                    stay,
+                                  ),
+                              );
+                              return (
+                                <option
+                                  key={r.id}
+                                  value={r.id}
+                                  disabled={isTakenInOther}
+                                >
+                                  {t('bookingDetail.roomOption', {
+                                    number: r.number,
+                                    cottage: r.cottageName,
+                                    remaining: r.remainingBeds,
+                                    capacity: r.capacity,
+                                    category: r.categoryCode,
+                                  })}
+                                  {isTakenInOther
+                                    ? ` ${t('bookingDetail.alreadySelectedInOther', { defaultValue: '(выбран в другом)' })}`
+                                    : ''}
+                                </option>
+                              );
+                            })}
+                          </Select>
+                          {isGroup && indexInLine === 0 ? (
+                            <div className="grid grid-cols-3 items-end gap-2">
+                              {GUEST_FIELDS.map((field) => (
+                                <Field key={field} label={t(`common.${field}`)}>
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    value={guests[field]}
+                                    onChange={(e) =>
+                                      onPartyGuestsChange(
+                                        segId,
+                                        field,
+                                        Number(e.target.value),
+                                      )
+                                    }
+                                  />
+                                </Field>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    }),
+                  )}
                 </div>
               </div>
             )}
@@ -1233,11 +1229,23 @@ export function BookingDetailPage() {
               </div>
             ) : null}
 
-            {priceResetNotice ? (
+            {roomsPlan?.repriced ? (
+              <div className="sm:col-span-2 rounded-md border border-emerald-100 bg-emerald-50/60 px-3 py-2 text-sm text-emerald-900">
+                {t('bookingDetail.livePriceRooms', {
+                  rooms: roomsPlan.rooms
+                    .map(({ number, amount }) => `№${number} ${formatMoney(amount)}`)
+                    .join(' + '),
+                  total: formatMoney(roomsPlan.total),
+                  deposit: formatMoney(roomsPlan.deposit),
+                })}
+              </div>
+            ) : null}
+
+            {totalWasReset ? (
               <div className="sm:col-span-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
                 {t('bookingDetail.priceResetNotice', {
-                  from: formatMoney(priceResetNotice.from),
-                  to: formatMoney(priceResetNotice.to),
+                  from: formatMoney(booking?.totalAmount),
+                  to: formatMoney(autoTotal),
                 })}
               </div>
             ) : null}
@@ -1253,11 +1261,8 @@ export function BookingDetailPage() {
                 </Field>
                 <Field label={t('bookingDetail.totalAmountLabel')}>
                   <MoneyInput
-                    value={form.totalAmount}
-                    onValueChange={(val) => {
-                      setPriceResetNotice(null);
-                      setForm((f) => ({ ...f, totalAmount: val }));
-                    }}
+                    value={shownTotal}
+                    onValueChange={setTypedTotal}
                     required
                   />
                 </Field>
@@ -1311,6 +1316,44 @@ export function BookingDetailPage() {
             <div className="flex flex-col gap-2">
               {(booking?.allowedTransitions ?? []).map((s) => {
                 const blocked = s === 'checked_out' && checkOutBlockedByDebt;
+                if (s === 'deposit_paid' && missingDeposit > 0) {
+                  return (
+                    <div
+                      key={s}
+                      className="space-y-2 rounded-md border border-stone-200 bg-stone-50 p-2"
+                    >
+                      <Field label={t('bookingDetail.depositMethodLabel')}>
+                        <Select
+                          value={depositMethod}
+                          onChange={(e) =>
+                            setDepositMethod(
+                              e.target.value as ManualPaymentMethod,
+                            )
+                          }
+                        >
+                          {MANUAL_PAYMENT_METHODS.map((m) => (
+                            <option key={m} value={m}>
+                              {paymentProviderLabel(m)}
+                            </option>
+                          ))}
+                        </Select>
+                      </Field>
+                      <Button
+                        className="w-full"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void onTransition(s)}
+                      >
+                        {statusActionLabel(s)}
+                      </Button>
+                      <p className="text-xs text-[var(--muted)]">
+                        {t('bookingDetail.depositPaymentHint', {
+                          amount: formatMoney(missingDeposit),
+                        })}
+                      </p>
+                    </div>
+                  );
+                }
                 return (
                   <Button
                     key={s}
@@ -1375,14 +1418,24 @@ export function BookingDetailPage() {
                 {relevantLocks.map((l) => (
                   <li
                     key={l.id}
-                    className="rounded border border-stone-200 bg-stone-50 px-2 py-1"
+                    className="flex items-center justify-between gap-2 rounded border border-stone-200 bg-stone-50 px-2 py-1"
                   >
-                    {t('bookingDetail.lockLine', {
-                      room: l.roomNumber,
-                      checkIn: formatDate(l.checkIn),
-                      checkOut: formatDate(l.checkOut),
-                      reason: l.reason ?? t('common.emDash'),
-                    })}
+                    <span>
+                      {t('bookingDetail.lockLine', {
+                        room: l.roomNumber,
+                        checkIn: formatDate(l.checkIn),
+                        checkOut: formatDate(l.checkOut),
+                        reason: l.reason ?? t('common.emDash'),
+                      })}
+                    </span>
+                    <Button
+                      className="shrink-0 px-2 py-1 text-xs"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => void onOpenRoom(l)}
+                    >
+                      {t('bookingDetail.openRoomAction')}
+                    </Button>
                   </li>
                 ))}
               </ul>

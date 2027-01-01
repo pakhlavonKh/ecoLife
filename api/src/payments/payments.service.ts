@@ -9,12 +9,19 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   ActorType,
   BookingStatus,
+  Payment,
   PaymentProvider as PrismaPaymentProvider,
   PaymentRecordStatus,
   PaymentStatus,
   Prisma,
 } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
+import { AvailabilityService } from '../availability/availability.service';
+import {
+  BOOKING_WITH_ROOMS,
+  lockBooking,
+  type BookingWithRooms,
+} from '../common/db/row-locks';
 import { PrismaService } from '../prisma/prisma.service';
 import { decimalToString, toDecimal } from '../common/utils/money';
 import { randomUUID } from 'crypto';
@@ -42,6 +49,11 @@ import { MockProvider } from './providers/mock.provider';
 import { PaymeProvider } from './providers/payme.provider';
 import { CreatePaymeCardDto, PayPaymeReceiptDto } from './dto/payme-card.dto';
 
+/** Offline money written to the database, not announced yet. */
+export type RecordedPayment = {
+  payment: Payment;
+  booking: BookingWithRooms;
+};
 
 @Injectable()
 export class PaymentsService {
@@ -54,6 +66,7 @@ export class PaymentsService {
     private readonly mock: MockProvider,
     private readonly payme: PaymeProvider,
     private readonly click: ClickProvider,
+    private readonly availability: AvailabilityService,
   ) {}
 
   enabledProviders(): PaymentProviderName[] {
@@ -197,8 +210,8 @@ export class PaymentsService {
 
   /**
    * Admin offline payment (cash / card / transfer / terminal).
-   * Adds to paid_amount; sets paid_full when complete.
-   * If booking is still pending_payment and payment covers deposit → deposit_paid.
+   * Adds to paid_amount; sets paid_full when complete. Without an amount the whole
+   * unpaid balance is taken, more than the balance is refused.
    */
   async recordManualPayment(
     bookingId: string,
@@ -211,181 +224,175 @@ export class PaymentsService {
         `Invalid offline payment method "${provider}". Allowed: cash, card, transfer, terminal`,
       );
     }
-    const method = provider;
 
-    const booking = await this.prisma.booking.findUnique({
-      where: { id: bookingId },
-      include: {
-        customer: true,
-        bookingRooms: {
-          include: {
-            room: { include: { cottage: true, category: true } },
+    const recorded = await this.prisma.$transaction(
+      async (tx) => {
+        const booking = await lockBooking(tx, bookingId);
+        if (
+          booking.status === BookingStatus.cancelled ||
+          booking.status === BookingStatus.checked_out
+        ) {
+          throw new BadRequestException(
+            `Cannot record payment for booking in status ${booking.status}`,
+          );
+        }
+
+        // Not remaining_amount: for online bookings it excludes the unpaid deposit.
+        const due = booking.totalAmount.sub(booking.paidAmount);
+        if (due.lte(0)) {
+          throw new BadRequestException('Booking is already fully paid');
+        }
+        const amount = amountStr ? toDecimal(amountStr) : due;
+        if (amount.lte(0)) {
+          throw new BadRequestException('amount must be positive');
+        }
+        if (amount.gt(due)) {
+          throw new BadRequestException(
+            `amount exceeds remaining balance (${decimalToString(due)})`,
+          );
+        }
+        return this.addManualPayment(tx, booking, { provider, amount, actor });
+      },
+      { timeout: 15000 },
+    );
+    this.announceManualPayment(recorded);
+
+    const { payment, booking } = recorded;
+    return {
+      payment: {
+        id: payment.id,
+        provider: payment.provider,
+        amount: decimalToString(payment.amount),
+        status: payment.status,
+      },
+      booking: {
+        id: booking.id,
+        publicCode: booking.publicCode,
+        paymentStatus: booking.paymentStatus,
+        status: booking.status,
+        paidAmount: decimalToString(booking.paidAmount),
+        remainingAmount: decimalToString(booking.remainingAmount),
+        totalAmount: decimalToString(booking.totalAmount),
+        depositAmount: decimalToString(booking.depositAmount),
+      },
+    };
+  }
+
+  /**
+   * Write offline money inside the caller's transaction: payment row, booking amounts
+   * and statuses, audit. The booking must come from lockBooking(). A pending booking
+   * whose deposit is covered becomes deposit_paid; any money at all stops its hold.
+   * Call announceManualPayment() after the commit.
+   */
+  async addManualPayment(
+    tx: Prisma.TransactionClient,
+    booking: BookingWithRooms,
+    money: {
+      provider: ManualPaymentProvider;
+      amount: Decimal;
+      actor: { type: ActorType; id: string; note?: string };
+    },
+  ): Promise<RecordedPayment> {
+    const { provider, amount, actor } = money;
+    await this.availability.assertExpiredHoldNotResold(tx, booking);
+
+    const paidAmount = booking.paidAmount.add(amount);
+    const remainingAmount = booking.totalAmount.sub(paidAmount);
+    const paidInFull = remainingAmount.lte(0);
+    const depositCovered = paidInFull || paidAmount.gte(booking.depositAmount);
+
+    let paymentStatus: PaymentStatus = PaymentStatus.unpaid;
+    if (paidInFull) {
+      paymentStatus = PaymentStatus.paid_full;
+    } else if (depositCovered) {
+      paymentStatus = PaymentStatus.deposit_paid;
+    }
+    const status =
+      booking.status === BookingStatus.pending_payment && depositCovered
+        ? BookingStatus.deposit_paid
+        : booking.status;
+
+    const payment = await tx.payment.create({
+      data: {
+        bookingId: booking.id,
+        provider: provider as PrismaPaymentProvider,
+        providerTxnId: `${provider}-${randomUUID()}`,
+        amount,
+        currency: 'UZS',
+        status: PaymentRecordStatus.succeeded,
+        payload: {
+          purpose: 'admin_manual',
+          note: actor.note ?? null,
+          recordedBy: actor.id,
+        },
+      },
+    });
+
+    const updated = await tx.booking.update({
+      where: { id: booking.id },
+      data: {
+        paidAmount,
+        remainingAmount: paidInFull ? new Decimal(0) : remainingAmount,
+        paymentStatus,
+        status,
+        expiresAt: null,
+      },
+      include: BOOKING_WITH_ROOMS,
+    });
+
+    await tx.auditLog.create({
+      data: {
+        actorType: actor.type,
+        actorId: actor.id,
+        entity: 'payment',
+        entityId: payment.id,
+        action: 'manual_received',
+        diff: {
+          before: {
+            paidAmount: decimalToString(booking.paidAmount),
+            paymentStatus: booking.paymentStatus,
+            status: booking.status,
+          },
+          after: {
+            paidAmount: decimalToString(paidAmount),
+            paymentStatus,
+            status,
+            amount: decimalToString(amount),
+            provider,
+            note: actor.note ?? null,
           },
         },
       },
     });
-    if (!booking) {
-      throw new NotFoundException('Booking not found');
-    }
-    if (
-      booking.status === BookingStatus.cancelled ||
-      booking.status === BookingStatus.checked_out
-    ) {
-      throw new BadRequestException(
-        `Cannot record payment for booking in status ${booking.status}`,
-      );
-    }
 
-    const remaining = booking.remainingAmount;
-    if (remaining.lte(0)) {
-      throw new BadRequestException('Booking is already fully paid');
-    }
+    return { payment, booking: updated };
+  }
 
-    const amount = amountStr ? toDecimal(amountStr) : remaining;
-    if (amount.lte(0)) {
-      throw new BadRequestException('amount must be positive');
-    }
-    if (amount.gt(remaining)) {
-      throw new BadRequestException(
-        `amount exceeds remaining balance (${decimalToString(remaining)})`,
-      );
-    }
-
-    const result = await this.prisma.$transaction(async (tx) => {
-      const paidAmount = booking.paidAmount.add(amount);
-      const remainingAmount = booking.totalAmount.sub(paidAmount);
-
-      let paymentStatus: PaymentStatus;
-      if (paidAmount.gte(booking.totalAmount)) {
-        paymentStatus = PaymentStatus.paid_full;
-      } else if (paidAmount.gte(booking.depositAmount)) {
-        paymentStatus = PaymentStatus.deposit_paid;
-      } else {
-        paymentStatus = PaymentStatus.unpaid;
-      }
-
-      let status = booking.status;
-      if (
-        booking.status === BookingStatus.pending_payment &&
-        paidAmount.gte(booking.depositAmount)
-      ) {
-        status = BookingStatus.deposit_paid;
-      }
-
-      const payment = await tx.payment.create({
-        data: {
-          bookingId,
-          provider: method as PrismaPaymentProvider,
-          providerTxnId: `${method}-${randomUUID()}`,
-          amount,
-          currency: 'UZS',
-          status: PaymentRecordStatus.succeeded,
-          payload: {
-            purpose: 'admin_manual',
-            note: actor.note ?? null,
-            recordedBy: actor.id,
-          },
-        },
-      });
-
-      const updated = await tx.booking.update({
-        where: { id: bookingId },
-        data: {
-          paidAmount,
-          remainingAmount: remainingAmount.lt(0)
-            ? new Decimal(0)
-            : remainingAmount,
-          paymentStatus,
-          status,
-          ...(status !== BookingStatus.pending_payment
-            ? { expiresAt: null }
-            : {}),
-        },
-        include: {
-          customer: true,
-          bookingRooms: {
-            include: {
-              room: { include: { cottage: true, category: true } },
-            },
-          },
-        },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          actorType: actor.type,
-          actorId: actor.id,
-          entity: 'payment',
-          entityId: payment.id,
-          action: 'manual_received',
-          diff: {
-            before: {
-              paidAmount: decimalToString(booking.paidAmount),
-              paymentStatus: booking.paymentStatus,
-              status: booking.status,
-            },
-            after: {
-              paidAmount: decimalToString(paidAmount),
-              paymentStatus,
-              status,
-              amount: decimalToString(amount),
-              provider: method,
-              note: actor.note ?? null,
-            },
-          },
-        },
-      });
-
-      return { payment, booking: updated };
-    });
-
+  /** Tell the staff about offline money — only after the transaction is committed. */
+  announceManualPayment({ payment, booking }: RecordedPayment): void {
+    const afterDeposit = booking.totalAmount.sub(booking.depositAmount);
     const received: PaymentReceivedPayload = {
-      bookingId,
-      paymentId: result.payment.id,
+      bookingId: booking.id,
+      paymentId: payment.id,
       publicCode: booking.publicCode,
-      provider: method,
-      amount: decimalToString(amount),
-      providerTxnId: result.payment.providerTxnId ?? '',
-      ...(result.booking.totalAmount.eq(result.booking.priceOriginal)
+      provider: payment.provider,
+      amount: decimalToString(payment.amount),
+      providerTxnId: payment.providerTxnId ?? '',
+      ...(booking.totalAmount.eq(booking.priceOriginal)
         ? {}
         : {
             priceAdjustment: {
-              priceOriginal: decimalToString(result.booking.priceOriginal),
-              totalAmount: decimalToString(result.booking.totalAmount),
-              depositAmount: decimalToString(result.booking.depositAmount),
-              // Negotiated balance after deposit (unchanged by this cash row).
+              priceOriginal: decimalToString(booking.priceOriginal),
+              totalAmount: decimalToString(booking.totalAmount),
+              depositAmount: decimalToString(booking.depositAmount),
+              // Negotiated balance after deposit (unchanged by this payment).
               remainingAmount: decimalToString(
-                result.booking.totalAmount.sub(result.booking.depositAmount).lt(
-                  0,
-                )
-                  ? new Decimal(0)
-                  : result.booking.totalAmount.sub(
-                      result.booking.depositAmount,
-                    ),
+                afterDeposit.lt(0) ? new Decimal(0) : afterDeposit,
               ),
             },
           }),
     };
     this.events.emit(PAYMENT_RECEIVED_EVENT, received);
-
-    return {
-      payment: {
-        id: result.payment.id,
-        provider: result.payment.provider,
-        amount: decimalToString(result.payment.amount),
-        status: result.payment.status,
-      },
-      booking: {
-        id: result.booking.id,
-        publicCode: result.booking.publicCode,
-        paymentStatus: result.booking.paymentStatus,
-        status: result.booking.status,
-        paidAmount: decimalToString(result.booking.paidAmount),
-        remainingAmount: decimalToString(result.booking.remainingAmount),
-        totalAmount: decimalToString(result.booking.totalAmount),
-        depositAmount: decimalToString(result.booking.depositAmount),
-      },
-    };
   }
 
   async getPaymentForMockPage(paymentId: string) {

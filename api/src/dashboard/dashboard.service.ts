@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { BookingStatus, PaymentRecordStatus } from '@prisma/client';
+import { activeHoldWhere } from '../availability/hold';
 import {
   addLocalDays,
   formatLocalDate,
@@ -80,15 +81,7 @@ export class DashboardService {
         },
       }),
       this.prisma.booking.count(),
-      this.prisma.booking.count({
-        where: {
-          status: BookingStatus.pending_payment,
-          OR: [
-            { expiresAt: null },
-            { expiresAt: { gt: new Date() } },
-          ],
-        },
-      }),
+      this.prisma.booking.count({ where: activeHoldWhere(new Date()) }),
       this.prisma.room.aggregate({
         where: { isActive: true },
         _sum: { capacity: true },

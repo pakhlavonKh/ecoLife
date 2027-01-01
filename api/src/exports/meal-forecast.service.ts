@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingStatus } from '@prisma/client';
+import { isHoldExpired } from '../availability/hold';
 import {
   addLocalDays,
   formatLocalDate,
@@ -126,11 +127,8 @@ export class MealForecastService {
       orderBy: [{ checkIn: 'asc' }, { publicCode: 'asc' }],
     });
 
-    const now = Date.now();
-    const activeBookings = bookings.filter((b) => {
-      if (b.status !== BookingStatus.pending_payment) return true;
-      return b.expiresAt == null || b.expiresAt.getTime() > now;
-    });
+    const now = new Date();
+    const activeBookings = bookings.filter((b) => !isHoldExpired(b, now));
 
     const stays: StayForMeals[] = activeBookings.map((b) => ({
       checkIn: b.checkIn,

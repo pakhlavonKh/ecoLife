@@ -8,6 +8,7 @@ import helmet from 'helmet';
 import { Logger } from 'nestjs-pino';
 import { AppModule } from './app.module';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
+import { TRUSTED_PROXIES } from './common/utils/client-address';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
@@ -28,6 +29,9 @@ async function bootstrap() {
   // send If-None-Match after the first hit, and clients then see "" as data.
   app.set('etag', false);
   app.disable('etag');
+
+  // req.ip = the caller, not the nginx container: rate limits are counted by it.
+  app.set('trust proxy', TRUSTED_PROXIES);
 
   app.setGlobalPrefix('api/v1');
 

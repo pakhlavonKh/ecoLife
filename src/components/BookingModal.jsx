@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { fetchAvailability } from '../api/availability';
 import { createBooking } from '../api/bookings';
@@ -70,6 +70,7 @@ function BookingModal({
   const [loadingRooms, setLoadingRooms] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const errorRef = useRef(null);
   const [nights, setNights] = useState(0);
   const [requestResult, setRequestResult] = useState(null);
   const [paymeModalData, setPaymeModalData] = useState(null);
@@ -128,7 +129,8 @@ function BookingModal({
     setCheckInTime(hint.time);
   };
 
-  const loadRooms = useCallback(async () => {
+  /** @param {string} [conflict] why the chosen room was refused; the guest then picks another one */
+  const loadRooms = useCallback(async (conflict = '') => {
     if (!checkIn || !checkOut || !category?.code) return;
     if (!isValidStay(checkIn, checkOut, checkInTime, checkOutTime)) {
       setRooms([]);
@@ -140,7 +142,8 @@ function BookingModal({
     }
 
     setLoadingRooms(true);
-    setError('');
+    setError(conflict);
+    if (conflict) setRoomId('');
     try {
       const data = await fetchAvailability({
         checkIn,
@@ -164,6 +167,7 @@ function BookingModal({
         .filter((r) => r && r.availableFrom);
       setRooms(list);
       setAlternatives(alts);
+      if (conflict) return;
       setRoomId((prev) =>
         list.some((r) => r.id === prev) ? prev : list[0]?.id || '',
       );
@@ -195,6 +199,14 @@ function BookingModal({
   useEffect(() => {
     loadRooms();
   }, [loadRooms]);
+
+  // After a refused request the reloaded room list may push the message out of sight.
+  // Runs only when an attempt to book ends, not on every message.
+  useEffect(() => {
+    if (!submitting && error) {
+      errorRef.current?.scrollIntoView({ block: 'center' });
+    }
+  }, [submitting]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -272,10 +284,7 @@ function BookingModal({
       setError(t('bookingError'));
     } catch (err) {
       if (isConflictError(err)) {
-        setError(
-          getErrorMessage(err, t('bookingModal.bedsUnavailable')),
-        );
-        await loadRooms();
+        await loadRooms(t('bookingModal.roomTaken'));
       } else {
         setError(getErrorMessage(err, t('bookingError')));
       }
@@ -628,7 +637,7 @@ function BookingModal({
             ) : null}
 
             {error ? (
-              <p className="booking-modal__error" role="alert">
+              <p ref={errorRef} className="booking-modal__error" role="alert">
                 {error}
               </p>
             ) : null}

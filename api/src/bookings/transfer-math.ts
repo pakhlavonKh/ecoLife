@@ -194,16 +194,62 @@ export type ExtendMoneyPreview = {
   newNights: number;
   catalogAddedAmount: Decimal;
   appliedAddedAmount: Decimal;
+  /** appliedAddedAmount divided between the extended rooms, in the given order. */
+  roomAmounts: Decimal[];
   previousTotal: Decimal;
   newTotal: Decimal;
 };
 
+/** Guests of one extended room and the prices of the room they stay in. */
+export type ExtendedRoomPrice = {
+  counts: GuestCounts;
+  prices: CategoryPersonPrices;
+};
+
+/** Divide `amount` in proportion to `weights`; the last share takes the rounding. */
+export function divideAmount(
+  amount: Decimal,
+  weights: readonly Decimal[],
+): Decimal[] {
+  const sum = weights.reduce((acc, w) => acc.add(w), new Decimal(0));
+  let left = amount;
+  return weights.map((weight, index) => {
+    if (index === weights.length - 1) {
+      return left;
+    }
+    const share = sum.gt(0)
+      ? amount.mul(weight).div(sum)
+      : amount.div(weights.length);
+    const rounded = share.toDecimalPlaces(2);
+    left = left.sub(rounded);
+    return rounded;
+  });
+}
+
+/** Extend money for one room — see calcRoomsExtendMoney. */
 export function calcExtendMoney(params: {
   previousCheckIn: Date;
   previousCheckOut: Date;
   newCheckOut: Date;
   counts: GuestCounts;
   prices: CategoryPersonPrices;
+  previousTotal: Decimal | string | number;
+  /** Admin override for the added-nights charge. */
+  addedAmountOverride?: Decimal | string | number | null;
+}): ExtendMoneyPreview {
+  const { counts, prices, ...rest } = params;
+  return calcRoomsExtendMoney({ ...rest, rooms: [{ counts, prices }] });
+}
+
+/**
+ * Added nights are paid in every room that stays longer: its own guests at the
+ * prices of its own category. A negotiated amount covers all rooms together.
+ */
+export function calcRoomsExtendMoney(params: {
+  previousCheckIn: Date;
+  previousCheckOut: Date;
+  newCheckOut: Date;
+  rooms: readonly ExtendedRoomPrice[];
   previousTotal: Decimal | string | number;
   /** Admin override for the added-nights charge. */
   addedAmountOverride?: Decimal | string | number | null;
@@ -217,39 +263,20 @@ export function calcExtendMoney(params: {
     params.previousCheckIn,
     params.previousCheckOut,
   );
-  const newNights = nightsBetween(params.previousCheckIn, params.newCheckOut);
-  const addedNights = newNights - previousNights;
-  if (addedNights < 1) {
-    // Same calendar night count (e.g. only time change later same day) —
-    // still charge at least the extend window as 1 night when checkOut moves.
-    // Spec: pay for added nights; if calendar nights unchanged, treat as 1.
-    const forcedAdded = 1;
-    const catalogAddedAmount = calcTotalAmount(
-      forcedAdded,
-      params.counts,
-      params.prices,
-    );
-    const appliedAddedAmount =
-      params.addedAmountOverride != null
-        ? toDecimal(params.addedAmountOverride).toDecimalPlaces(2)
-        : catalogAddedAmount;
-    const previousTotal = toDecimal(params.previousTotal);
-    return {
-      previousNights,
-      addedNights: forcedAdded,
-      newNights: previousNights + forcedAdded,
-      catalogAddedAmount,
-      appliedAddedAmount,
-      previousTotal,
-      newTotal: previousTotal.add(appliedAddedAmount).toDecimalPlaces(2),
-    };
-  }
-
-  const catalogAddedAmount = calcExtendAmount(
-    addedNights,
-    params.counts,
-    params.prices,
+  // Same calendar night count (e.g. only time change later same day) —
+  // still charge at least the extend window as 1 night when checkOut moves.
+  // Spec: pay for added nights; if calendar nights unchanged, treat as 1.
+  const addedNights = Math.max(
+    1,
+    nightsBetween(params.previousCheckIn, params.newCheckOut) - previousNights,
   );
+
+  const catalogByRoom = params.rooms.map((room) =>
+    calcExtendAmount(addedNights, room.counts, room.prices),
+  );
+  const catalogAddedAmount = catalogByRoom
+    .reduce((sum, amount) => sum.add(amount), new Decimal(0))
+    .toDecimalPlaces(2);
   const appliedAddedAmount =
     params.addedAmountOverride != null
       ? toDecimal(params.addedAmountOverride).toDecimalPlaces(2)
@@ -258,9 +285,10 @@ export function calcExtendMoney(params: {
   return {
     previousNights,
     addedNights,
-    newNights,
+    newNights: previousNights + addedNights,
     catalogAddedAmount,
     appliedAddedAmount,
+    roomAmounts: divideAmount(appliedAddedAmount, catalogByRoom),
     previousTotal,
     newTotal: previousTotal.add(appliedAddedAmount).toDecimalPlaces(2),
   };
@@ -276,6 +304,7 @@ export function buildPriceBreakdown(params: {
     bedsBooked: number;
     amount: Decimal | string | number;
     isActive: boolean;
+    guests?: GuestCounts;
     nightlySubtotal?: string;
     nights?: number;
     categoryCode?: string;
@@ -293,6 +322,9 @@ export function buildPriceBreakdown(params: {
     bedsBooked: s.bedsBooked,
     amount: decimalToString(s.amount),
     isActive: s.isActive,
+    adults: s.guests?.adults,
+    children: s.guests?.children,
+    infants: s.guests?.infants,
     nightlySubtotal: s.nightlySubtotal,
     nights: s.nights,
     categoryCode: s.categoryCode,

@@ -23,6 +23,34 @@ export class UpdateBookingRoomDto {
   @ApiProperty({ description: 'New room UUID for this segment' })
   @IsUUID()
   roomId!: string;
+
+  @ApiPropertyOptional({
+    minimum: 0,
+    description:
+      'Guests of this room. Required for every room of a group when the number of guests changes.',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(50)
+  adults?: number;
+
+  @ApiPropertyOptional({ minimum: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(50)
+  children?: number;
+
+  @ApiPropertyOptional({ minimum: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(50)
+  infants?: number;
 }
 
 export class UpdateBookingDto {

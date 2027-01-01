@@ -3,11 +3,13 @@ import { useTranslation } from 'react-i18next';
 import { bookingsApi, inventoryApi } from '../api/adminApi';
 import { getErrorMessage, getErrorPayload } from '../api/client';
 import type { Booking, Category, TransferOffer } from '../api/types';
+import { addedNights, roomsUntilCheckOut } from '../lib/booking-rooms';
 import {
   calcAgeTotal,
   formatDate,
   formatMoney,
-  nightsBetween,
+  formatMoneyInput,
+  unformatMoneyInput,
 } from '../lib/format';
 import { DateField } from './DateField';
 import { TimeField } from './TimeField';
@@ -20,14 +22,16 @@ type Props = {
   onDone: (message: string) => void;
 };
 
+/** The server's answer when one room cannot be extended in place. */
+type BlockedRoom = {
+  message: string;
+  bookingRoomId?: string;
+  offers: TransferOffer[];
+};
+
 export function ExtendBookingModal({ booking, open, onClose, onDone }: Props) {
   const { t } = useTranslation();
-  const last = useMemo(() => {
-    const active = [...(Array.isArray(booking.rooms) ? booking.rooms : [])]
-      .filter((r) => r.isActive)
-      .sort((a, b) => (a.segmentIndex ?? 0) - (b.segmentIndex ?? 0));
-    return active[active.length - 1] ?? booking.rooms[0];
-  }, [booking]);
+  const staying = useMemo(() => roomsUntilCheckOut(booking), [booking]);
 
   const [newCheckOut, setNewCheckOut] = useState(booking.checkOut);
   const [newCheckOutTime, setNewCheckOutTime] = useState(
@@ -36,8 +40,7 @@ export function ExtendBookingModal({ booking, open, onClose, onDone }: Props) {
   const [addedAmount, setAddedAmount] = useState('');
   const [note, setNote] = useState('');
   const [categories, setCategories] = useState<Category[]>([]);
-  const [offers, setOffers] = useState<TransferOffer[] | null>(null);
-  const [blockedMessage, setBlockedMessage] = useState('');
+  const [blocked, setBlocked] = useState<BlockedRoom | null>(null);
   const [transferToRoomId, setTransferToRoomId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -48,96 +51,66 @@ export function ExtendBookingModal({ booking, open, onClose, onDone }: Props) {
     setNewCheckOutTime(booking.checkOutTime || '12:00');
     setAddedAmount('');
     setNote('');
-    setOffers(null);
-    setBlockedMessage('');
+    setBlocked(null);
     setTransferToRoomId('');
     setError('');
-    void inventoryApi.categories().then((res) => setCategories(res.data));
+    inventoryApi
+      .categories()
+      .then((res) => setCategories(res.data))
+      .catch((err: unknown) => setError(getErrorMessage(err)));
   }, [open, booking]);
 
-  const currentCat = categories.find((c) => c.code === last?.categoryCode);
-  const currentCheckOut = last?.checkOut ?? booking.checkOut;
+  const nights = addedNights(booking, newCheckOut);
 
-  const addedNights = useMemo(() => {
-    if (!newCheckOut || !currentCheckOut) return 0;
-    if (newCheckOut <= currentCheckOut.slice(0, 10)) return 0;
-    return nightsBetween(currentCheckOut, newCheckOut);
-  }, [newCheckOut, currentCheckOut]);
+  /** Price-list cost of the added nights per room; null until the prices are known. */
+  const costs = useMemo(() => {
+    if (nights < 1) return null;
+    const offer = blocked?.offers.find((o) => o.id === transferToRoomId);
+    const list = staying.map((room) => {
+      const moves = offer && room.bookingRoomId === blocked?.bookingRoomId;
+      const prices = moves
+        ? offer
+        : categories.find((c) => c.code === room.categoryCode);
+      return prices
+        ? {
+            number: moves ? offer.number : room.number,
+            guests: room.adults + room.children,
+            amount: calcAgeTotal(prices, room, nights),
+          }
+        : null;
+    });
+    return list.every((cost) => cost !== null) ? list : null;
+  }, [nights, staying, categories, blocked, transferToRoomId]);
 
-  const catalogAdded = useMemo(() => {
-    if (!currentCat || addedNights < 1) return 0;
-    return calcAgeTotal(
-      {
-        priceAdult: currentCat.priceAdult,
-        priceChild: currentCat.priceChild,
-        priceInfant: currentCat.priceInfant,
-      },
-      {
-        adults: booking.adults,
-        children: booking.children,
-        infants: booking.infants,
-      },
-      addedNights,
-    );
-  }, [currentCat, addedNights, booking.adults, booking.children, booking.infants]);
+  const catalogAdded =
+    costs?.reduce((sum, cost) => sum + cost.amount, 0) ?? null;
 
+  // Another term, room or price: start from the price list again, staff can bargain.
   useEffect(() => {
-    if (addedNights < 1) {
-      setAddedAmount('');
-      return;
-    }
-    if (addedAmount === '' || offers) {
-      setAddedAmount(String(catalogAdded));
-    }
-    // Seed catalog amount when nights/prices change; keep bargains otherwise.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addedNights, catalogAdded]);
-
-  const offerSelected = offers?.find((o) => o.id === transferToRoomId) ?? null;
-
-  const offerCatalogAdded = useMemo(() => {
-    if (!offerSelected || addedNights < 1) return null;
-    return calcAgeTotal(
-      {
-        priceAdult: offerSelected.priceAdult,
-        priceChild: offerSelected.priceChild,
-        priceInfant: offerSelected.priceInfant,
-      },
-      {
-        adults: booking.adults,
-        children: booking.children,
-        infants: booking.infants,
-      },
-      addedNights,
-    );
-  }, [
-    offerSelected,
-    addedNights,
-    booking.adults,
-    booking.children,
-    booking.infants,
-  ]);
-
-  useEffect(() => {
-    if (offerCatalogAdded == null) return;
-    setAddedAmount(String(offerCatalogAdded));
-  }, [offerCatalogAdded]);
+    setAddedAmount(catalogAdded === null ? '' : formatMoneyInput(catalogAdded));
+  }, [catalogAdded]);
 
   if (!open) return null;
 
+  function forgetOffers() {
+    setBlocked(null);
+    setTransferToRoomId('');
+  }
+
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
-    if (addedNights < 1 && !transferToRoomId) {
+    if (nights < 1) {
       setError(t('bookingDetail.extendMustBeLater'));
       return;
     }
     setBusy(true);
     setError('');
     try {
+      const amount = unformatMoneyInput(addedAmount);
       const { data } = await bookingsApi.extend(booking.id, {
         newCheckOut,
         newCheckOutTime,
-        ...(addedAmount !== '' ? { addedAmount: Number(addedAmount) } : {}),
+        ...(amount !== '' ? { addedAmount: Number(amount) } : {}),
         ...(transferToRoomId ? { transferToRoomId } : {}),
         ...(note.trim() ? { note: note.trim() } : {}),
       });
@@ -152,20 +125,22 @@ export function ExtendBookingModal({ booking, open, onClose, onDone }: Props) {
       const payload = getErrorPayload<{
         code?: string;
         transferOffers?: TransferOffer[];
+        requested?: { bookingRoomId?: string };
         message?: string;
       }>(err);
       if (
         payload?.code === 'EXTEND_BLOCKED' &&
         Array.isArray(payload.transferOffers)
       ) {
-        setOffers(payload.transferOffers);
-        setBlockedMessage(
-          typeof payload.message === 'string'
-            ? payload.message
-            : t('bookingDetail.extendBlocked'),
-        );
+        setBlocked({
+          message:
+            typeof payload.message === 'string'
+              ? payload.message
+              : t('bookingDetail.extendBlocked'),
+          bookingRoomId: payload.requested?.bookingRoomId,
+          offers: payload.transferOffers,
+        });
         setTransferToRoomId('');
-        setError('');
       } else {
         setError(getErrorMessage(err));
       }
@@ -187,45 +162,64 @@ export function ExtendBookingModal({ booking, open, onClose, onDone }: Props) {
         </div>
         <form className="grid gap-3 p-4" onSubmit={onSubmit}>
           <ErrorBox message={error} />
-          {last ? (
-            <p className="text-sm text-[var(--muted)]">
-              {t('bookingDetail.extendCurrentRoom', {
-                room: last.number,
-                category: last.categoryCode,
-                checkOut: `${formatDate(last.checkOut ?? booking.checkOut)} ${last.checkOutTime || booking.checkOutTime}`,
-              })}
-            </p>
-          ) : null}
+          <p className="text-sm text-[var(--muted)]">
+            {staying.length > 1
+              ? t('bookingDetail.extendGroupRooms', {
+                  rooms: staying.map((r) => `№${r.number}`).join(', '),
+                  checkOut: `${formatDate(booking.checkOut)} ${booking.checkOutTime}`,
+                })
+              : staying.map((room) =>
+                  t('bookingDetail.extendCurrentRoom', {
+                    room: room.number,
+                    category: room.categoryCode,
+                    checkOut: `${formatDate(room.checkOut)} ${room.checkOutTime}`,
+                  }),
+                )}
+          </p>
 
           <Field label={t('bookingDetail.extendNewCheckOut')}>
             <div className="grid grid-cols-[1fr_auto] gap-2">
               <DateField
                 value={newCheckOut}
-                min={currentCheckOut?.slice(0, 10)}
+                min={booking.checkOut}
                 onChange={(v) => {
                   setNewCheckOut(v);
-                  setOffers(null);
-                  setBlockedMessage('');
-                  setTransferToRoomId('');
+                  forgetOffers();
                 }}
                 required
               />
               <TimeField
                 value={newCheckOutTime}
-                onChange={setNewCheckOutTime}
+                onChange={(v) => {
+                  setNewCheckOutTime(v);
+                  forgetOffers();
+                }}
                 required
               />
             </div>
           </Field>
 
-          {addedNights > 0 && currentCat ? (
+          {costs ? (
             <div className="rounded-md border border-emerald-100 bg-emerald-50/70 px-3 py-2 text-sm">
               <p>
                 {t('bookingDetail.extendCostPreview', {
-                  nights: addedNights,
+                  nights,
                   catalog: formatMoney(catalogAdded),
                 })}
               </p>
+              {costs.length > 1 ? (
+                <ul className="mt-1 text-xs text-[var(--muted)]">
+                  {costs.map((cost) => (
+                    <li key={cost.number}>
+                      {t('bookingDetail.extendRoomCost', {
+                        room: cost.number,
+                        guests: cost.guests,
+                        amount: formatMoney(cost.amount),
+                      })}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
               <div className="mt-2">
                 <Field label={t('bookingDetail.extendAmountLabel')}>
                   <MoneyInput
@@ -241,9 +235,18 @@ export function ExtendBookingModal({ booking, open, onClose, onDone }: Props) {
             </div>
           ) : null}
 
-          {offers ? (
+          {blocked && blocked.offers.length === 0 ? (
             <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
-              <p className="font-medium">{blockedMessage}</p>
+              <p className="font-medium">{blocked.message}</p>
+              <p className="mt-1 text-xs">
+                {t('bookingDetail.transferNoRooms')}
+              </p>
+            </div>
+          ) : null}
+
+          {blocked && blocked.offers.length > 0 ? (
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
+              <p className="font-medium">{blocked.message}</p>
               <p className="mt-1 text-xs">
                 {t('bookingDetail.extendOffersHint')}
               </p>
@@ -257,7 +260,7 @@ export function ExtendBookingModal({ booking, open, onClose, onDone }: Props) {
                     <option value="">
                       {t('bookingDetail.extendPickOffer')}
                     </option>
-                    {offers.map((o) => (
+                    {blocked.offers.map((o) => (
                       <option key={o.id} value={o.id}>
                         {t('bookingDetail.extendOfferOption', {
                           number: o.number,
@@ -290,12 +293,10 @@ export function ExtendBookingModal({ booking, open, onClose, onDone }: Props) {
             <Button
               type="submit"
               disabled={
-                busy ||
-                addedNights < 1 ||
-                (offers != null && !transferToRoomId)
+                busy || nights < 1 || (blocked != null && !transferToRoomId)
               }
             >
-              {offers
+              {blocked
                 ? t('bookingDetail.extendConfirmWithTransfer')
                 : t('bookingDetail.extendConfirm')}
             </Button>

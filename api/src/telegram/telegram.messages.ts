@@ -213,6 +213,19 @@ export function formatTransferred(
   }
 
   const b = payload.booking;
+  const others = payload.alsoExtended ?? [];
+  const roomLines = (end: BookingTransferredPayload['from']): string[] => [
+    `${tt(lang, 'common.room')}: ${[end, ...others]
+      .map(
+        (r) =>
+          `${cottageLabel(r.cottageName, lang)} / ${escapeHtml(r.roomNumber)}`,
+      )
+      .join(', ')}`,
+    // Rooms of a group may be of different classes.
+    ...(others.length === 0
+      ? [`${tt(lang, 'events.category')}: ${escapeHtml(end.categoryCode)}`]
+      : []),
+  ];
   const lines = [
     `<b>${tt(lang, transferTitleKey(payload.operation))}</b>`,
     `${tt(lang, 'common.code')}: <code>${escapeHtml(b.publicCode)}</code>`,
@@ -220,8 +233,7 @@ export function formatTransferred(
     `${tt(lang, 'common.phone')}: ${escapeHtml(b.phone)}`,
     '',
     `<b>${tt(lang, 'events.was')}</b>`,
-    `${tt(lang, 'common.room')}: ${cottageLabel(payload.from.cottageName, lang)} / ${escapeHtml(payload.from.roomNumber)}`,
-    `${tt(lang, 'events.category')}: ${escapeHtml(payload.from.categoryCode)}`,
+    ...roomLines(payload.from),
   ];
 
   if (payload.operation === 'extend' && payload.previousCheckOut) {
@@ -237,8 +249,7 @@ export function formatTransferred(
   lines.push(
     '',
     `<b>${tt(lang, 'events.now')}</b>`,
-    `${tt(lang, 'common.room')}: ${cottageLabel(payload.to.cottageName, lang)} / ${escapeHtml(payload.to.roomNumber)}`,
-    `${tt(lang, 'events.category')}: ${escapeHtml(payload.to.categoryCode)}`,
+    ...roomLines(payload.to),
     `${tt(lang, 'common.dates')}: ${
       payload.operation === 'extend'
         ? `${formatDateTimeRu(b.checkIn, b.checkInTime)} → ${formatDateTimeRu(b.checkOut, b.checkOutTime)}`

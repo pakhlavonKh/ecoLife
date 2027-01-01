@@ -5,6 +5,7 @@ import {
   hasOverlappingLock,
   maxOccupiedOverStay,
   remainingBeds,
+  STAFF_EXTRA_GUESTS,
   type OccupancyStay,
 } from '../occupancy';
 
@@ -372,6 +373,26 @@ describe('interval-sweep occupancy + cleaning buffer (HOURLY Phase 2)', () => {
         false,
       ),
     ).toBe(true);
+  });
+});
+
+describe('extra beds for staff', () => {
+  const extra = { maxExtraCapacity: STAFF_EXTRA_GUESTS };
+
+  it('stretch an empty room only', () => {
+    expect(canAcceptGuests(2, 0, 4, false, extra)).toBe(true);
+    expect(canAcceptGuests(2, 0, 5, false, extra)).toBe(false);
+  });
+
+  it('are not given to a second party in the same room', () => {
+    expect(canAcceptGuests(2, 2, 1, false, extra)).toBe(false);
+    expect(canAcceptGuests(7, 5, 2, false, extra)).toBe(true);
+    expect(canAcceptGuests(7, 5, 3, false, extra)).toBe(false);
+  });
+
+  it('do not exist for the public site or a closed room', () => {
+    expect(canAcceptGuests(2, 0, 3, false)).toBe(false);
+    expect(canAcceptGuests(2, 0, 1, true, extra)).toBe(false);
   });
 });
 

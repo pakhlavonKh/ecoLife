@@ -19,14 +19,18 @@ export type BookingRoom = {
   number: string;
   capacity: number;
   bedsBooked: number;
+  /** Guests of this room only: a group has its own guests in every room. */
+  adults: number;
+  children: number;
+  infants: number;
   cottageId?: string;
   cottageName: string;
   categoryCode: string;
   isActive: boolean;
-  checkIn?: string;
-  checkOut?: string;
-  checkInTime?: string;
-  checkOutTime?: string;
+  checkIn: string;
+  checkOut: string;
+  checkInTime: string;
+  checkOutTime: string;
   checkInAt?: string;
   checkOutAt?: string;
   segmentIndex?: number;
@@ -71,6 +75,8 @@ export type TransferOffer = {
   priceChild: string;
   priceInfant: string;
 };
+
+export type ManualPaymentMethod = 'cash' | 'card' | 'transfer' | 'terminal';
 
 export type BookingPayment = {
   id: string;

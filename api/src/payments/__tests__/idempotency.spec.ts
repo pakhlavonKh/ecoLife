@@ -76,6 +76,7 @@ describe('PaymentsService.applyWebhookEvent', () => {
       {} as never,
       {} as never,
       {} as never,
+      {} as never,
     );
   });
 

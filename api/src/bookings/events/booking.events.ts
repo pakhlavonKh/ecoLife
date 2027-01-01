@@ -26,6 +26,10 @@ export type PriceBreakdownSegment = {
   bedsBooked: number;
   amount: string;
   isActive: boolean;
+  /** Guests of this room — a group booking has its own guests in every room. */
+  adults?: number;
+  children?: number;
+  infants?: number;
   /** Optional pricing detail for UI / audit (filled from Phase 2). */
   nightlySubtotal?: string;
   nights?: number;
@@ -127,4 +131,6 @@ export type BookingTransferredPayload = {
   /** Previous check-out before extend (local date + time). */
   previousCheckOut?: string;
   previousCheckOutTime?: string;
+  /** Group booking: the other rooms that were extended together with from → to. */
+  alsoExtended?: Array<{ cottageName: string; roomNumber: string }>;
 };

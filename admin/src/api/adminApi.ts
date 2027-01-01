@@ -9,6 +9,7 @@ import type {
   CustomerListItem,
   DashboardStats,
   ExtendBookingResult,
+  ManualPaymentMethod,
   Room,
   RoomLock,
   TelegramInvite,
@@ -43,8 +44,16 @@ export const bookingsApi = {
     api.post<Booking>('/api/v1/admin/bookings', body),
   update: (id: string, body: Record<string, unknown>) =>
     api.patch<Booking>(`/api/v1/admin/bookings/${id}`, body),
-  transition: (id: string, status: string) =>
-    api.patch<Booking>(`/api/v1/admin/bookings/${id}/status`, { status }),
+  /** `paymentMethod` says how the deposit was paid, for status `deposit_paid` only. */
+  transition: (
+    id: string,
+    status: string,
+    paymentMethod?: ManualPaymentMethod,
+  ) =>
+    api.patch<Booking>(`/api/v1/admin/bookings/${id}/status`, {
+      status,
+      ...(paymentMethod ? { paymentMethod } : {}),
+    }),
   cash: (id: string, amount?: string, note?: string) =>
     api.post(`/api/v1/admin/bookings/${id}/payments/cash`, {
       ...(amount ? { amount } : {}),
@@ -52,7 +61,7 @@ export const bookingsApi = {
     }),
   markPayment: (
     id: string,
-    provider: 'cash' | 'card' | 'transfer' | 'terminal',
+    provider: ManualPaymentMethod,
     amount?: string,
     note?: string,
   ) =>
@@ -144,6 +153,7 @@ export const roomLocksApi = {
     reason?: string;
     bookingId?: string;
   }) => api.post<RoomLock>('/api/v1/admin/room-locks', body),
+  remove: (id: string) => api.delete(`/api/v1/admin/room-locks/${id}`),
 };
 
 export const dashboardApi = {

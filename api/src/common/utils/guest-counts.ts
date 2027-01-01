@@ -2,9 +2,9 @@ import type { Decimal } from '@prisma/client/runtime/library';
 
 /** Age-band boundaries (exclusive upper bounds for child/infant labels). */
 export type AgeBandConfig = {
-  /** Children are under this age (default 12). */
+  /** Children are under this age (default 14). */
   childMaxAge: number;
-  /** Infants are under this age (default 3). */
+  /** Infants are under this age (default 5). */
   infantMaxAge: number;
 };
 
@@ -24,8 +24,8 @@ export function readAgeBandConfig(env: {
   get: (key: string) => string | undefined;
 }): AgeBandConfig {
   return {
-    childMaxAge: Number(env.get('CHILD_MAX_AGE') ?? 12),
-    infantMaxAge: Number(env.get('INFANT_MAX_AGE') ?? 3),
+    childMaxAge: Number(env.get('CHILD_MAX_AGE') ?? 14),
+    infantMaxAge: Number(env.get('INFANT_MAX_AGE') ?? 5),
   };
 }
 

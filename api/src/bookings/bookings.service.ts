@@ -16,7 +16,15 @@ import {
 } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { AvailabilityService, BEDS_UNAVAILABLE_MESSAGE } from '../availability/availability.service';
+import { expiredHoldWhere, isHoldExpired } from '../availability/hold';
+import { STAFF_EXTRA_GUESTS } from '../availability/occupancy';
 import { AuditService, type AuditActor } from '../audit/audit.service';
+import {
+  BOOKING_WITH_ROOMS,
+  lockBooking,
+  lockRoomRows,
+  type BookingWithRooms,
+} from '../common/db/row-locks';
 import { validateStayDates, nightsBetween } from '../common/utils/dates';
 import {
   addLocalDays,
@@ -45,8 +53,22 @@ import {
 import { isPaymentsEnabled } from '../common/utils/env-flag';
 import { normalizePhoneE164 } from '../common/utils/phone';
 import { generatePublicCode } from '../common/utils/public-code';
-import { PaymentsService } from '../payments/payments.service';
+import { findOrCreateCustomer } from '../customers/find-or-create-customer';
+import type { ManualPaymentProvider } from '../payments/manual-payment.constants';
+import {
+  PaymentsService,
+  type RecordedPayment,
+} from '../payments/payments.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { RoomLocksService } from '../room-locks/room-locks.service';
+import {
+  groupIntoLines,
+  guestsBySegment,
+  linesUntilCheckOut,
+  needsMorePlace,
+  nightsPerSegment,
+  type StayBounds,
+} from './booking-lines';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import {
   CreateManualBookingDto,
@@ -66,6 +88,7 @@ import {
   BookingTransferredPayload,
   PriceBreakdown,
 } from './events/booking.events';
+import { planSegmentEdit, type SegmentRequest } from './segment-edit';
 import {
   assertTransition,
   formatDebtUzs,
@@ -76,7 +99,7 @@ import {
 } from './status-machine';
 import {
   buildPriceBreakdown,
-  calcExtendMoney,
+  calcRoomsExtendMoney,
   calcTransferMoney,
   formatTransferAt,
   splitStayAtTransfer,
@@ -135,6 +158,17 @@ function isExclusionOrConflict(error: unknown): boolean {
   );
 }
 
+type BookingSegment = BookingWithRooms['bookingRooms'][number];
+type BookingRoomDetails = BookingSegment['room'];
+
+/** A room of the booking whose guests stay until the check-out. */
+type StayingRoom = {
+  segment: BookingSegment;
+  counts: GuestCounts;
+  beds: number;
+  amount: Decimal;
+};
+
 @Injectable()
 export class BookingsService {
   constructor(
@@ -144,6 +178,7 @@ export class BookingsService {
     private readonly payments: PaymentsService,
     private readonly events: EventEmitter2,
     private readonly auditService: AuditService,
+    private readonly roomLocks: RoomLocksService,
   ) {}
 
   async createPublic(dto: CreateBookingDto) {
@@ -219,31 +254,21 @@ export class BookingsService {
             totalAmount,
             room.category.depositPercent,
           );
-          const remainingAmount = totalAmount.sub(depositAmount);
+          // A request is paid to the staff, so the guest still owes the whole sum.
+          const remainingAmount = paymentsEnabled
+            ? totalAmount.sub(depositAmount)
+            : totalAmount;
           const priceBreakdown = formatPriceBreakdownParts(
             counts,
             prices,
             stay.nights,
           );
 
-          let customer = await tx.customer.findFirst({ where: { phone } });
-          if (customer) {
-            customer = await tx.customer.update({
-              where: { id: customer.id },
-              data: {
-                firstName: dto.firstName.trim(),
-                lastName: dto.lastName.trim(),
-              },
-            });
-          } else {
-            customer = await tx.customer.create({
-              data: {
-                firstName: dto.firstName.trim(),
-                lastName: dto.lastName.trim(),
-                phone,
-              },
-            });
-          }
+          const customer = await findOrCreateCustomer(tx, {
+            firstName: dto.firstName,
+            lastName: dto.lastName,
+            phone,
+          });
 
           const expiresAt = new Date(Date.now() + holdMs);
 
@@ -453,22 +478,33 @@ export class BookingsService {
     };
   }
 
+  /**
+   * Booking summary for the success page. Codes are short and the endpoint needs no
+   * login, so it must never return who the guest is, their phone or staff notes.
+   */
   async getByPublicCode(publicCode: string) {
     const booking = await this.prisma.booking.findUnique({
       where: { publicCode },
-      include: {
-        customer: true,
-        bookingRooms: {
-          include: {
-            room: { include: { cottage: true, category: true } },
-          },
-        },
-      },
+      include: BOOKING_WITH_ROOMS,
     });
     if (!booking) {
       throw new NotFoundException('Booking not found');
     }
-    return this.toView(booking);
+    return {
+      publicCode: booking.publicCode,
+      status: booking.status,
+      paymentStatus: booking.paymentStatus,
+      checkIn: formatLocalDate(booking.checkIn),
+      checkOut: formatLocalDate(booking.checkOut),
+      totalAmount: decimalToString(booking.totalAmount),
+      depositAmount: decimalToString(booking.depositAmount),
+      paidAmount: decimalToString(booking.paidAmount),
+      remainingAmount: decimalToString(booking.remainingAmount),
+      rooms: booking.bookingRooms.map((br) => ({
+        number: br.room.number,
+        cottageName: br.room.cottage.name,
+      })),
+    };
   }
 
   async listAdmin(filters?: {
@@ -650,14 +686,7 @@ export class BookingsService {
       const booking = await this.prisma.$transaction(
         async (tx) => {
           const roomIds = roomInputs.map((r) => r.roomId);
-          for (const rid of roomIds) {
-            const locked = await tx.$queryRaw<{ id: string }[]>`
-              SELECT id FROM rooms WHERE id = ${rid}::uuid FOR UPDATE
-            `;
-            if (locked.length === 0) {
-              throw new NotFoundException(`Room not found (${rid})`);
-            }
-          }
+          await lockRoomRows(tx, roomIds);
 
           const dbRooms = await tx.room.findMany({
             where: { id: { in: roomIds } },
@@ -704,9 +733,14 @@ export class BookingsService {
             };
             const beds = occupyingBeds(counts);
 
-            if (room.capacity + 2 < beds) {
+            if (beds < 1) {
               throw new BadRequestException(
-                `Room ${room.number} capacity (${room.capacity}) plus 2 extra allowed guests is less than occupying guests (${beds}; infants excluded)`,
+                `В номере ${room.number} нет гостей. Распределите гостей по номерам или уберите этот номер.`,
+              );
+            }
+            if (room.capacity + STAFF_EXTRA_GUESTS < beds) {
+              throw new BadRequestException(
+                `Room ${room.number} capacity (${room.capacity}) plus ${STAFF_EXTRA_GUESTS} extra allowed guests is less than occupying guests (${beds}; infants excluded)`,
               );
             }
 
@@ -717,7 +751,7 @@ export class BookingsService {
               stay.checkIn,
               stay.checkOut,
               tx,
-              { maxExtraCapacity: 2 },
+              { maxExtraCapacity: STAFF_EXTRA_GUESTS },
             );
 
             const prices = categoryPrices(room.category);
@@ -771,24 +805,11 @@ export class BookingsService {
                   })),
                 };
 
-          let customer = await tx.customer.findFirst({ where: { phone } });
-          if (customer) {
-            customer = await tx.customer.update({
-              where: { id: customer.id },
-              data: {
-                firstName: dto.firstName.trim(),
-                lastName: dto.lastName.trim(),
-              },
-            });
-          } else {
-            customer = await tx.customer.create({
-              data: {
-                firstName: dto.firstName.trim(),
-                lastName: dto.lastName.trim(),
-                phone,
-              },
-            });
-          }
+          const customer = await findOrCreateCustomer(tx, {
+            firstName: dto.firstName,
+            lastName: dto.lastName,
+            phone,
+          });
 
           let created = null as Awaited<
             ReturnType<typeof tx.booking.create>
@@ -933,20 +954,7 @@ export class BookingsService {
     try {
       const updated = await this.prisma.$transaction(
         async (tx) => {
-          const booking = await tx.booking.findUnique({
-            where: { id },
-            include: {
-              customer: true,
-              bookingRooms: {
-                include: {
-                  room: { include: { cottage: true, category: true } },
-                },
-              },
-            },
-          });
-          if (!booking) {
-            throw new NotFoundException('Booking not found');
-          }
+          const booking = await lockBooking(tx, id);
           if (
             booking.status === BookingStatus.cancelled ||
             booking.status === BookingStatus.checked_out
@@ -956,9 +964,9 @@ export class BookingsService {
             );
           }
 
-          const activeSegments = booking.bookingRooms
-            .filter((br) => br.isActive)
-            .sort((a, b) => a.segmentIndex - b.segmentIndex);
+          const activeSegments = booking.bookingRooms.filter(
+            (br) => br.isActive,
+          );
           const currentRoom =
             activeSegments[activeSegments.length - 1] ??
             booking.bookingRooms[0];
@@ -966,30 +974,7 @@ export class BookingsService {
             throw new BadRequestException('Booking has no rooms');
           }
 
-          const before = {
-            firstName: booking.customer.firstName,
-            lastName: booking.customer.lastName,
-            phone: booking.customer.phone,
-            roomId: currentRoom.roomId,
-            roomNumber: currentRoom.room.number,
-            cottageName: currentRoom.room.cottage.name,
-            category: currentRoom.room.category.name,
-            checkIn: formatLocalDate(booking.checkIn),
-            checkOut: formatLocalDate(booking.checkOut),
-            checkInTime: formatLocalTime(booking.checkIn),
-            checkOutTime: formatLocalTime(booking.checkOut),
-            notes: booking.notes ?? '',
-            priceOriginal: decimalToString(booking.priceOriginal),
-            totalAmount: decimalToString(booking.totalAmount),
-            depositAmount: decimalToString(booking.depositAmount),
-            paidAmount: decimalToString(booking.paidAmount),
-            remainingAmount: decimalToString(booking.remainingAmount),
-            bedsTotal: String(booking.bedsTotal),
-            adults: String(booking.adults),
-            children: String(booking.children),
-            infants: String(booking.infants),
-            paymentStatus: booking.paymentStatus,
-          };
+          const before = this.toDiffFields(booking);
 
           let phone = booking.customer.phone;
           if (dto.phone !== undefined) {
@@ -1013,7 +998,6 @@ export class BookingsService {
             checkOutTime: dto.checkOutTime ?? before.checkOutTime,
           });
 
-          const roomId = dto.roomId ?? currentRoom.roomId;
           const counts = guestCountsFromDto({
             adults: dto.adults ?? booking.adults,
             children: dto.children ?? booking.children,
@@ -1021,9 +1005,6 @@ export class BookingsService {
           });
           const beds = occupyingBeds(counts);
           const isMultiSegment = activeSegments.length > 1;
-          const hasSegmentRooms = Boolean(
-            dto.segmentRooms && dto.segmentRooms.length > 0,
-          );
           const wantsConsolidate = Boolean(dto.consolidateRoomId);
           const datesChanged =
             (dto.checkIn !== undefined && stay.checkInStr !== before.checkIn) ||
@@ -1036,252 +1017,45 @@ export class BookingsService {
           let depositAmount = booking.depositAmount;
           let priceBreakdown: PriceBreakdown | null =
             (booking.priceBreakdown as PriceBreakdown | null) ?? null;
+          const bargainedTotal =
+            dto.totalAmount === undefined
+              ? null
+              : toDecimal(dto.totalAmount).toDecimalPlaces(2);
+          if (bargainedTotal?.lte(0)) {
+            throw new BadRequestException('totalAmount must be greater than 0');
+          }
 
           if (isMultiSegment && !wantsConsolidate) {
-            // Multi-room / multi-segment booking:
-            // Rooms can be updated per segment AND dates can be shifted/updated for all rooms in the booking!
-            const deltaMs = stay.checkIn.getTime() - booking.checkIn.getTime();
-            const sameNights =
-              stay.nights === nightsBetween(booking.checkIn, booking.checkOut);
-
-            // Pre-lock all target rooms in sorted UUID order to prevent deadlocks
-            const allTargetRoomIds = Array.from(
-              new Set(
-                activeSegments.map(
-                  (seg) =>
-                    dto.segmentRooms?.find((o) => o.bookingRoomId === seg.id)?.roomId ??
-                    seg.roomId,
-                ),
-              ),
-            ).sort();
-
-            const locked = await tx.$queryRaw<{ id: string }[]>`
-              SELECT id FROM rooms
-              WHERE id IN (${Prisma.join(allTargetRoomIds.map((rid) => Prisma.sql`${rid}::uuid`))})
-              ORDER BY id
-              FOR UPDATE
-            `;
-            if (locked.length !== allTargetRoomIds.length) {
-              throw new NotFoundException('One or more target rooms not found');
+            const edited = await this.editSegments(tx, booking, {
+              totals: counts,
+              stay: datesChanged ? stay : null,
+              requested: dto.segmentRooms ?? [],
+            });
+            if (edited.repriced) {
+              totalAmount = edited.total;
+              priceOriginal = edited.total;
+              depositAmount = edited.deposit;
             }
-
-            const targetRooms = await tx.room.findMany({
-              where: { id: { in: allTargetRoomIds } },
-              include: { category: true, cottage: true },
-            });
-            const targetRoomMap = new Map(targetRooms.map((r) => [r.id, r]));
-
-            for (const seg of activeSegments) {
-              const segTargetRoomId =
-                dto.segmentRooms?.find((o) => o.bookingRoomId === seg.id)?.roomId ??
-                seg.roomId;
-              const roomChanged = segTargetRoomId !== seg.roomId;
-
-              // Calculate new dates for this segment:
-              let segNewCheckIn = seg.checkIn;
-              let segNewCheckOut = seg.checkOut;
-
-              if (datesChanged) {
-                const coversWholeStay =
-                  seg.checkIn.getTime() === booking.checkIn.getTime() &&
-                  seg.checkOut.getTime() === booking.checkOut.getTime();
-
-                if (coversWholeStay || activeSegments.length === 1) {
-                  segNewCheckIn = stay.checkIn;
-                  segNewCheckOut = stay.checkOut;
-                } else if (sameNights) {
-                  segNewCheckIn = new Date(seg.checkIn.getTime() + deltaMs);
-                  segNewCheckOut = new Date(seg.checkOut.getTime() + deltaMs);
-                } else {
-                  if (seg.checkIn.getTime() === booking.checkIn.getTime()) {
-                    segNewCheckIn = stay.checkIn;
-                  }
-                  if (seg.checkOut.getTime() === booking.checkOut.getTime()) {
-                    segNewCheckOut = stay.checkOut;
-                  }
-                }
-              }
-
-              if (segNewCheckIn.getTime() >= segNewCheckOut.getTime()) {
-                throw new BadRequestException(
-                  `Room ${seg.room.number} new stay dates are invalid. Adjust stay duration or use transfer/extend.`,
-                );
-              }
-
-              const targetRoom = targetRoomMap.get(segTargetRoomId);
-              if (!targetRoom || !targetRoom.isActive || !targetRoom.cottage.isActive) {
-                throw new BadRequestException(
-                  `Target room ${targetRoom?.number ?? segTargetRoomId} is not available`,
-                );
-              }
-              if (!targetRoom.category.isActive) {
-                throw new BadRequestException(
-                  `Target category for room ${targetRoom.number} is not available`,
-                );
-              }
-              if (targetRoom.capacity + 2 < seg.bedsBooked) {
-                throw new BadRequestException(
-                  `Room ${targetRoom.number} capacity (${targetRoom.capacity}) plus 2 extra allowed guests is less than occupying guests (${seg.bedsBooked}; infants excluded)`,
-                );
-              }
-
-              // Overlap check with other active segments in this booking
-              const otherOverlap = activeSegments.some((other) => {
-                if (other.id === seg.id) return false;
-                const otherTargetRoomId =
-                  dto.segmentRooms?.find((o) => o.bookingRoomId === other.id)?.roomId ??
-                  other.roomId;
-                if (otherTargetRoomId !== targetRoom.id) return false;
-                const otherCoversWhole =
-                  other.checkIn.getTime() === booking.checkIn.getTime() &&
-                  other.checkOut.getTime() === booking.checkOut.getTime();
-                const otherNewIn = datesChanged
-                  ? (otherCoversWhole
-                      ? stay.checkIn
-                      : sameNights
-                        ? new Date(other.checkIn.getTime() + deltaMs)
-                        : other.checkIn.getTime() === booking.checkIn.getTime()
-                          ? stay.checkIn
-                          : other.checkIn)
-                  : other.checkIn;
-                const otherNewOut = datesChanged
-                  ? (otherCoversWhole
-                      ? stay.checkOut
-                      : sameNights
-                        ? new Date(other.checkOut.getTime() + deltaMs)
-                        : other.checkOut.getTime() === booking.checkOut.getTime()
-                          ? stay.checkOut
-                          : other.checkOut)
-                  : other.checkOut;
-                return (
-                  otherNewIn.getTime() < segNewCheckOut.getTime() &&
-                  otherNewOut.getTime() > segNewCheckIn.getTime()
-                );
-              });
-              if (otherOverlap) {
-                throw new BadRequestException(
-                  `Room ${targetRoom.number} is already occupied by another segment in this booking during overlapping dates`,
-                );
-              }
-
-              // Availability check in availability engine if occupying
-              if (
-                OCCUPYING_STATUSES.includes(booking.status) &&
-                (roomChanged || datesChanged)
-              ) {
-                await this.availability.assertRoomAcceptsGuests(
-                  targetRoom.id,
-                  targetRoom.capacity,
-                  seg.bedsBooked,
-                  segNewCheckIn,
-                  segNewCheckOut,
-                  tx,
-                  { excludeBookingId: id, maxExtraCapacity: 2 },
-                );
-              }
-
-              // Calculate new segment amount if dates changed or room changed
-              let newAmount = seg.amount ? toDecimal(seg.amount) : new Decimal(0);
-              const sameCategory = seg.room.categoryId === targetRoom.categoryId;
-              if (datesChanged || !sameCategory) {
-                const segNights = Math.max(
-                  1,
-                  calendarNightsBetween(segNewCheckIn, segNewCheckOut),
-                );
-                const segmentCounts: GuestCounts = {
-                  adults: seg.bedsBooked,
-                  children: 0,
-                  infants: 0,
-                };
-                const newPrices = categoryPrices(targetRoom.category);
-                newAmount = calcTotalAmount(segNights, segmentCounts, newPrices);
-              }
-
-              await tx.bookingRoom.update({
-                where: { id: seg.id },
-                data: {
-                  roomId: targetRoom.id,
-                  checkIn: segNewCheckIn,
-                  checkOut: segNewCheckOut,
-                  amount: newAmount,
-                },
-              });
+            if (bargainedTotal) {
+              totalAmount = bargainedTotal;
             }
-
-            const allActiveRooms = await tx.bookingRoom.findMany({
-              where: { bookingId: id, isActive: true },
-              include: { room: { include: { cottage: true, category: true } } },
-              orderBy: { segmentIndex: 'asc' },
-            });
-
-            let sumSegments = new Decimal(0);
-            const updatedSegments = allActiveRooms.map((br) => {
-              const amt = br.amount ? toDecimal(br.amount) : new Decimal(0);
-              sumSegments = sumSegments.add(amt);
-              return {
-                roomId: br.roomId,
-                roomNumber: br.room.number,
-                categoryCode: br.room.category.code,
-                bookingRoomId: br.id,
-                checkIn: br.checkIn.toISOString(),
-                checkOut: br.checkOut.toISOString(),
-                nights: Math.max(1, calendarNightsBetween(br.checkIn, br.checkOut)),
-                bedsBooked: br.bedsBooked,
-                amount: decimalToString(amt),
-                isActive: br.isActive,
-                segmentIndex: br.segmentIndex,
-              };
-            });
-
-            const anyRoomChanged = activeSegments.some((seg) => {
-              const targetId =
-                dto.segmentRooms?.find((o) => o.bookingRoomId === seg.id)?.roomId ??
-                seg.roomId;
-              return targetId !== seg.roomId;
-            });
-            const inventoryChanged = datesChanged || anyRoomChanged;
-            if (inventoryChanged) {
-              totalAmount = sumSegments;
-              priceOriginal = sumSegments;
-              const primaryCategory =
-                allActiveRooms[0]?.room.category ?? currentRoom.room.category;
-              depositAmount = calcDepositAmount(
-                totalAmount,
-                primaryCategory.depositPercent,
-              );
+            if (edited.changed) {
+              priceBreakdown = buildPriceBreakdown({
+                segments: this.describeSegments(edited.rooms, edited.guests),
+                total: totalAmount,
+              });
+            } else if (priceBreakdown) {
               priceBreakdown = {
-                version: 1,
+                ...priceBreakdown,
                 total: decimalToString(totalAmount),
-                segments: updatedSegments as any,
-                lastAdjustment: {
-                  operation: anyRoomChanged ? 'transfer' : 'extend',
-                  amount: decimalToString(totalAmount.minus(booking.totalAmount)),
-                },
               };
-            }
-
-            if (dto.totalAmount !== undefined) {
-              const bargained = toDecimal(dto.totalAmount);
-              if (bargained.lte(0)) {
-                throw new BadRequestException('totalAmount must be greater than 0');
-              }
-              totalAmount = bargained.toDecimalPlaces(2);
-              if (priceBreakdown) {
-                priceBreakdown = {
-                  ...priceBreakdown,
-                  total: decimalToString(totalAmount),
-                };
-              }
             }
           } else {
             // Single room booking OR consolidating multi-segment into a single room
             const targetRoomId =
               dto.consolidateRoomId ?? dto.roomId ?? currentRoom.roomId;
 
-            const locked = await tx.$queryRaw<{ id: string }[]>`
-              SELECT id FROM rooms WHERE id = ${targetRoomId}::uuid FOR UPDATE
-            `;
-            if (locked.length === 0) {
+            if (!(await lockRoomRows(tx, [targetRoomId])).has(targetRoomId)) {
               throw new NotFoundException('Room not found');
             }
 
@@ -1295,9 +1069,17 @@ export class BookingsService {
             if (!room.category.isActive) {
               throw new BadRequestException('Category is not available');
             }
-            if (room.capacity + 2 < beds) {
+            const needsPlace =
+              wantsConsolidate ||
+              needsMorePlace(currentRoom, {
+                roomId: targetRoomId,
+                beds,
+                checkIn: stay.checkIn,
+                checkOut: stay.checkOut,
+              });
+            if (needsPlace && room.capacity + STAFF_EXTRA_GUESTS < beds) {
               throw new BadRequestException(
-                `Room capacity (${room.capacity}) plus 2 extra allowed guests is less than occupying guests (${beds}; infants excluded)`,
+                `Room capacity (${room.capacity}) plus ${STAFF_EXTRA_GUESTS} extra allowed guests is less than occupying guests (${beds}; infants excluded)`,
               );
             }
 
@@ -1315,10 +1097,7 @@ export class BookingsService {
             const inventoryChanged =
               stayOrRoomChanged || guestsChanged || wantsConsolidate;
 
-            if (
-              inventoryChanged &&
-              OCCUPYING_STATUSES.includes(booking.status)
-            ) {
+            if (needsPlace) {
               await this.availability.assertRoomAcceptsGuests(
                 room.id,
                 room.capacity,
@@ -1326,7 +1105,10 @@ export class BookingsService {
                 stay.checkIn,
                 stay.checkOut,
                 tx,
-                { excludeBookingId: id, maxExtraCapacity: 2 },
+                {
+                  excludeBookingId: id,
+                  maxExtraCapacity: STAFF_EXTRA_GUESTS,
+                },
               );
             }
 
@@ -1340,12 +1122,8 @@ export class BookingsService {
               priceOriginal = totalAmount;
             }
 
-            if (dto.totalAmount !== undefined) {
-              const bargained = toDecimal(dto.totalAmount);
-              if (bargained.lte(0)) {
-                throw new BadRequestException('totalAmount must be greater than 0');
-              }
-              totalAmount = bargained.toDecimalPlaces(2);
+            if (bargainedTotal) {
+              totalAmount = bargainedTotal;
             }
 
             if (inventoryChanged) {
@@ -1434,46 +1212,9 @@ export class BookingsService {
                 ? { notes: dto.notes.trim() || null }
                 : {}),
             },
-            include: {
-              customer: true,
-              bookingRooms: {
-                include: {
-                  room: { include: { cottage: true, category: true } },
-                },
-              },
-            },
+            include: BOOKING_WITH_ROOMS,
           });
-
-          const primaryActive =
-            after.bookingRooms.find((br) => br.isActive) ??
-            after.bookingRooms[0];
-          const afterDiff = {
-            firstName: after.customer.firstName,
-            lastName: after.customer.lastName,
-            phone: after.customer.phone,
-            roomId: primaryActive?.roomId ?? '',
-            roomNumber: after.bookingRooms
-              .filter((br) => br.isActive)
-              .map((br) => br.room.number)
-              .join(', '),
-            cottageName: primaryActive?.room.cottage.name ?? '',
-            category: primaryActive?.room.category.name ?? '',
-            checkIn: stay.checkInStr,
-            checkOut: stay.checkOutStr,
-            checkInTime: stay.checkInTime,
-            checkOutTime: stay.checkOutTime,
-            notes: after.notes ?? '',
-            priceOriginal: decimalToString(priceOriginal),
-            totalAmount: decimalToString(totalAmount),
-            depositAmount: decimalToString(depositAmount),
-            paidAmount: decimalToString(paidAmount),
-            remainingAmount: decimalToString(remainingAmount),
-            bedsTotal: String(after.bedsTotal),
-            adults: String(after.adults),
-            children: String(after.children),
-            infants: String(after.infants),
-            paymentStatus: after.paymentStatus,
-          };
+          const afterDiff = this.toDiffFields(after);
 
           await tx.auditLog.create({
             data: {
@@ -1644,90 +1385,99 @@ export class BookingsService {
   async transitionStatus(
     id: string,
     next: BookingStatus,
-    actor?: { type: ActorType; id?: string },
+    actor: { type: ActorType; id: string },
+    /** How the deposit was paid — for next = deposit_paid only. */
+    depositMethod: ManualPaymentProvider = 'cash',
   ) {
     try {
-      const result = await this.prisma.$transaction(async (tx) => {
-        const booking = await tx.booking.findUnique({
-          where: { id },
-          include: { bookingRooms: true },
-        });
-        if (!booking) {
-          throw new NotFoundException('Booking not found');
-        }
+      const result = await this.prisma.$transaction(
+        async (tx) => {
+          const booking = await lockBooking(tx, id);
+          const previousStatus = booking.status;
 
-        const previousStatus = booking.status;
-
-        try {
-          assertTransition(booking.status, next);
-        } catch {
-          throw new UnprocessableEntityException(
-            `Illegal status transition: ${booking.status} → ${next}`,
-          );
-        }
-
-        if (isCheckOutBlockedByDebt(next, booking.remainingAmount)) {
-          throw new UnprocessableEntityException(
-            `Нельзя выселить: задолженность ${formatDebtUzs(
-              booking.remainingAmount,
-            )}. Сначала отметьте оплату остатка.`,
-          );
-        }
-
-        const data: Prisma.BookingUpdateInput = { status: next };
-
-        if (next === BookingStatus.deposit_paid) {
-          data.paymentStatus = PaymentStatus.deposit_paid;
-          if (booking.paidAmount.lt(booking.depositAmount)) {
-            data.paidAmount = booking.depositAmount;
-            data.remainingAmount = booking.totalAmount.sub(
-              booking.depositAmount,
+          try {
+            assertTransition(booking.status, next);
+          } catch {
+            throw new UnprocessableEntityException(
+              `Illegal status transition: ${booking.status} → ${next}`,
             );
           }
-        }
 
-        if (releasesInventory(next)) {
-          await tx.bookingRoom.updateMany({
-            where: { bookingId: id },
-            data: { isActive: false },
-          });
-        }
+          if (isCheckOutBlockedByDebt(next, booking.remainingAmount)) {
+            throw new UnprocessableEntityException(
+              `Нельзя выселить: задолженность ${formatDebtUzs(
+                booking.remainingAmount,
+              )}. Сначала отметьте оплату остатка.`,
+            );
+          }
 
-        const after = await tx.booking.update({
-          where: { id },
-          data,
-          include: {
-            customer: true,
-            bookingRooms: {
-              include: {
-                room: { include: { cottage: true, category: true } },
+          let after: BookingWithRooms;
+          let recorded: RecordedPayment | null = null;
+          if (next === BookingStatus.deposit_paid) {
+            recorded = await this.recordMissingDeposit(
+              tx,
+              booking,
+              actor,
+              depositMethod,
+            );
+          }
+          if (recorded) {
+            after = recorded.booking;
+          } else {
+            if (releasesInventory(next)) {
+              await tx.bookingRoom.updateMany({
+                where: { bookingId: id },
+                data: { isActive: false },
+              });
+              await this.roomLocks.releaseForBooking(tx, id, actor);
+            }
+            after = await tx.booking.update({
+              where: { id },
+              data: {
+                status: next,
+                ...(next === BookingStatus.deposit_paid
+                  ? {
+                      expiresAt: null,
+                      paymentStatus:
+                        booking.paymentStatus === PaymentStatus.paid_full
+                          ? PaymentStatus.paid_full
+                          : PaymentStatus.deposit_paid,
+                    }
+                  : {}),
+              },
+              include: BOOKING_WITH_ROOMS,
+            });
+          }
+
+          await tx.auditLog.create({
+            data: {
+              actorType: actor.type,
+              actorId: actor.id,
+              entity: 'booking',
+              entityId: id,
+              action: 'status_change',
+              diff: {
+                before: { status: previousStatus },
+                after: { status: next },
               },
             },
-          },
+          });
+
+          return { after, previousStatus, recorded };
+        },
+        { timeout: 15000 },
+      );
+
+      if (result.recorded) {
+        // One message is enough: "payment received" already says it all.
+        this.payments.announceManualPayment(result.recorded);
+      } else {
+        this.events.emit(BOOKING_STATUS_CHANGED_EVENT, {
+          booking: this.toSnapshot(result.after),
+          previousStatus: result.previousStatus,
+          nextStatus: next,
         });
-
-        await tx.auditLog.create({
-          data: {
-            actorType: actor?.type ?? ActorType.system,
-            actorId: actor?.id ?? null,
-            entity: 'booking',
-            entityId: id,
-            action: 'status_change',
-            diff: {
-              before: { status: previousStatus },
-              after: { status: next },
-            },
-          },
-        });
-
-        return { after, previousStatus };
-      });
-
-      this.events.emit(BOOKING_STATUS_CHANGED_EVENT, {
-        booking: this.toSnapshot(result.after),
-        previousStatus: result.previousStatus,
-        nextStatus: next,
-      });
+      }
 
       return this.toView(result.after);
     } catch (error) {
@@ -1746,6 +1496,30 @@ export class BookingsService {
   }
 
   /**
+   * "Deposit received": the money must become a payment row, otherwise it is missing
+   * from the revenue and from the payment history.
+   * @returns null when nothing is missing (no deposit required or already paid).
+   */
+  private async recordMissingDeposit(
+    tx: Prisma.TransactionClient,
+    booking: BookingWithRooms,
+    actor: { type: ActorType; id: string },
+    provider: ManualPaymentProvider,
+  ): Promise<RecordedPayment | null> {
+    const required = Decimal.min(booking.depositAmount, booking.totalAmount);
+    const missing = required.sub(booking.paidAmount);
+    if (missing.gt(0)) {
+      return this.payments.addManualPayment(tx, booking, {
+        provider,
+        amount: missing,
+        actor,
+      });
+    }
+    await this.availability.assertExpiredHoldNotResold(tx, booking);
+    return null;
+  }
+
+  /**
    * Transfer / upgrade (TRANSFER.md §2–5): split stay at transferAt, free old
    * beds from that instant (no cleaning buffer) and occupy the new room — one
    * transaction through the availability engine (self-exclusion). Same category
@@ -1759,21 +1533,7 @@ export class BookingsService {
     try {
       const result = await this.prisma.$transaction(
         async (tx) => {
-          const booking = await tx.booking.findUnique({
-            where: { id },
-            include: {
-              customer: true,
-              bookingRooms: {
-                include: {
-                  room: { include: { cottage: true, category: true } },
-                },
-                orderBy: { segmentIndex: 'asc' },
-              },
-            },
-          });
-          if (!booking) {
-            throw new NotFoundException('Booking not found');
-          }
+          const booking = await lockBooking(tx, id);
           if (
             booking.status === BookingStatus.cancelled ||
             booking.status === BookingStatus.checked_out
@@ -1838,52 +1598,17 @@ export class BookingsService {
             );
           }
 
-          const isSingleRoom = activeSegments.length === 1;
-          const counts: GuestCounts = {
-            adults: booking.adults,
-            children: booking.children,
-            infants: booking.infants,
-          };
+          // Guests of this room only: a group has its own guests in every room.
+          const guests = guestsBySegment(
+            activeSegments,
+            booking,
+            booking.priceBreakdown,
+          );
+          const segmentCounts = guests.get(covering.id)!;
+          const beds = occupyingBeds(segmentCounts);
 
-          const priceBreakdownObj = booking.priceBreakdown as {
-            rooms?: Array<{
-              roomId: string;
-              adults?: number;
-              children?: number;
-              infants?: number;
-            }>;
-          } | null;
-          const breakdownRooms = Array.isArray(priceBreakdownObj?.rooms)
-            ? priceBreakdownObj!.rooms
-            : [];
-          const roomBd = breakdownRooms.find((r) => r.roomId === covering!.roomId);
-
-          const beds =
-            covering.bedsBooked > 0
-              ? covering.bedsBooked
-              : isSingleRoom
-                ? occupyingBeds(counts)
-                : Math.min(covering.room.capacity, booking.bedsTotal);
-
-          const segmentCounts: GuestCounts = roomBd
-            ? {
-                adults: roomBd.adults ?? beds,
-                children: roomBd.children ?? 0,
-                infants: roomBd.infants ?? 0,
-              }
-            : isSingleRoom
-              ? counts
-              : { adults: beds, children: 0, infants: 0 };
-
-          // Lock both rooms in stable UUID order to avoid deadlocks with create.
-          const lockIds = [covering.roomId, dto.roomId].sort();
-          const locked = await tx.$queryRaw<{ id: string }[]>`
-            SELECT id FROM rooms
-            WHERE id IN (${Prisma.join(lockIds.map((rid) => Prisma.sql`${rid}::uuid`))})
-            ORDER BY id
-            FOR UPDATE
-          `;
-          if (locked.length !== 2) {
+          const locked = await lockRoomRows(tx, [covering.roomId, dto.roomId]);
+          if (!locked.has(dto.roomId)) {
             throw new NotFoundException('Room not found');
           }
 
@@ -1906,9 +1631,9 @@ export class BookingsService {
               'Target room is already occupied by another room in this booking',
             );
           }
-          if (newRoom.capacity + 2 < beds) {
+          if (newRoom.capacity + STAFF_EXTRA_GUESTS < beds) {
             throw new BadRequestException(
-              `Room capacity (${newRoom.capacity}) plus 2 extra allowed guests is less than occupying guests (${beds}; infants excluded)`,
+              `Room capacity (${newRoom.capacity}) plus ${STAFF_EXTRA_GUESTS} extra allowed guests is less than occupying guests (${beds}; infants excluded)`,
             );
           }
 
@@ -1921,7 +1646,7 @@ export class BookingsService {
             transferAt,
             segmentEnd,
             tx,
-            { excludeBookingId: id, maxExtraCapacity: 2 },
+            { excludeBookingId: id, maxExtraCapacity: STAFF_EXTRA_GUESTS },
           );
 
           const sameCategory =
@@ -2007,7 +1732,7 @@ export class BookingsService {
               },
             });
 
-            await tx.bookingRoom.create({
+            const created = await tx.bookingRoom.create({
               data: {
                 bookingId: id,
                 roomId: newRoom.id,
@@ -2020,6 +1745,7 @@ export class BookingsService {
                 skipCleaningBuffer: false,
               },
             });
+            guests.set(created.id, segmentCounts);
           }
 
           let finalTotal = booking.totalAmount;
@@ -2060,26 +1786,7 @@ export class BookingsService {
           });
 
           const priceBreakdown = buildPriceBreakdown({
-            segments: afterRooms.map((br) => {
-              const segNights = nightsBetween(br.checkIn, br.checkOut);
-              const prices = categoryPrices(br.room.category);
-              return {
-                segmentIndex: br.segmentIndex,
-                bookingRoomId: br.id,
-                roomId: br.roomId,
-                checkIn: br.checkIn,
-                checkOut: br.checkOut,
-                bedsBooked: br.bedsBooked,
-                amount: br.amount ?? 0,
-                isActive: br.isActive,
-                nights: segNights,
-                nightlySubtotal: decimalToString(
-                  calcNightlySubtotal(counts, prices),
-                ),
-                categoryCode: br.room.category.code,
-                roomNumber: br.room.number,
-              };
-            }),
+            segments: this.describeSegments(afterRooms, guests),
             total: finalTotal,
             lastAdjustment: {
               operation: money.operation,
@@ -2097,15 +1804,7 @@ export class BookingsService {
               priceBreakdown: priceBreakdown as unknown as Prisma.InputJsonValue,
               // priceOriginal unchanged — catalog snapshot at creation
             },
-            include: {
-              customer: true,
-              bookingRooms: {
-                include: {
-                  room: { include: { cottage: true, category: true } },
-                },
-                orderBy: { segmentIndex: 'asc' },
-              },
-            },
+            include: BOOKING_WITH_ROOMS,
           });
 
           await tx.auditLog.create({
@@ -2214,9 +1913,10 @@ export class BookingsService {
   }
 
   /**
-   * Extend stay in the current (last) room. If the room cannot accept the
-   * extra nights → 409 with same-class transfer offers (TRANSFER.md §4).
-   * With transferToRoomId, append a new segment for the extension on that room.
+   * Extend the stay until a later check-out. A group leaves together, so every room
+   * that is occupied until the check-out is extended and paid for. If one room cannot
+   * accept the extra nights → 409 with same-class transfer offers (TRANSFER.md §4);
+   * with transferToRoomId its guests spend the added nights in that other room.
    */
   async extendBooking(
     id: string,
@@ -2226,48 +1926,23 @@ export class BookingsService {
     try {
       const preview = await this.prisma.$transaction(
         async (tx) => {
-          const booking = await tx.booking.findUnique({
-            where: { id },
-            include: {
-              customer: true,
-              bookingRooms: {
-                include: {
-                  room: { include: { cottage: true, category: true } },
-                },
-                orderBy: { segmentIndex: 'asc' },
-              },
-            },
-          });
-          if (!booking) {
-            throw new NotFoundException('Booking not found');
-          }
-          if (
-            booking.status === BookingStatus.cancelled ||
-            booking.status === BookingStatus.checked_out
-          ) {
-            throw new UnprocessableEntityException(
-              `Cannot extend booking in status ${booking.status}`,
-            );
-          }
+          const booking = await lockBooking(tx, id);
           if (!OCCUPYING_STATUSES.includes(booking.status)) {
             throw new UnprocessableEntityException(
               `Cannot extend booking in status ${booking.status}`,
             );
           }
 
-          const activeSegments = booking.bookingRooms.filter((br) => br.isActive);
-          const last =
-            activeSegments[activeSegments.length - 1] ??
-            booking.bookingRooms[booking.bookingRooms.length - 1];
-          if (!last) {
+          const activeSegments = booking.bookingRooms.filter(
+            (br) => br.isActive,
+          );
+          if (activeSegments.length === 0) {
             throw new BadRequestException('Booking has no room segments');
           }
 
-          const newCheckOutTime =
-            dto.newCheckOutTime ?? formatLocalTime(booking.checkOut);
           const newCheckOut = parseLocalDateTime(
             dto.newCheckOut,
-            newCheckOutTime,
+            dto.newCheckOutTime ?? formatLocalTime(booking.checkOut),
             'newCheckOut',
           );
           if (!(newCheckOut.getTime() > booking.checkOut.getTime())) {
@@ -2276,325 +1951,127 @@ export class BookingsService {
             );
           }
 
-          const isSingleRoom = activeSegments.length === 1;
-          const counts: GuestCounts = {
-            adults: booking.adults,
-            children: booking.children,
-            infants: booking.infants,
-          };
-          const beds =
-            last.bedsBooked > 0
-              ? last.bedsBooked
-              : isSingleRoom
-                ? occupyingBeds(counts)
-                : Math.min(last.room.capacity, booking.bedsTotal);
-          const prices = categoryPrices(last.room.category);
-          const money = calcExtendMoney({
+          const guests = guestsBySegment(
+            activeSegments,
+            booking,
+            booking.priceBreakdown,
+          );
+          const staying: StayingRoom[] = linesUntilCheckOut(
+            groupIntoLines(activeSegments),
+            booking.checkOut,
+          ).map((line) => {
+            const segment = line[line.length - 1]!;
+            const counts = guests.get(segment.id)!;
+            return {
+              segment,
+              counts,
+              beds: occupyingBeds(counts),
+              // Site bookings keep no amount per room: one room holds the whole sum.
+              amount:
+                segment.amount ??
+                (activeSegments.length === 1
+                  ? booking.totalAmount
+                  : calcTotalAmount(
+                      nightsPerSegment(line)[line.length - 1]!,
+                      counts,
+                      categoryPrices(segment.room.category),
+                    )),
+            };
+          });
+
+          await lockRoomRows(tx, [
+            ...staying.map((room) => room.segment.roomId),
+            ...(dto.transferToRoomId ? [dto.transferToRoomId] : []),
+          ]);
+
+          const blocked: StayingRoom[] = [];
+          for (const room of staying) {
+            const accepts = await this.availability.roomAcceptsGuests(
+              room.segment.roomId,
+              room.segment.room.capacity,
+              room.beds,
+              room.segment.checkOut,
+              newCheckOut,
+              tx,
+              { excludeBookingId: id, maxExtraCapacity: STAFF_EXTRA_GUESTS },
+            );
+            if (!accepts) {
+              blocked.push(room);
+            }
+          }
+
+          if (blocked.length > 1) {
+            throw new ConflictException(
+              `Продлить нельзя: на эти дату и время уже заняты номера ${blocked
+                .map((room) => room.segment.room.number)
+                .join(', ')}. Сначала переведите этих гостей в другие номера.`,
+            );
+          }
+
+          let moved: StayingRoom | null = null;
+          let target: BookingRoomDetails | null = null;
+          if (dto.transferToRoomId) {
+            moved = staying.length === 1 ? staying[0]! : (blocked[0] ?? null);
+            if (!moved) {
+              throw new BadRequestException(
+                'Все номера этой брони можно продлить без переезда. Закройте окно и продлите ещё раз.',
+              );
+            }
+            target = await this.findExtensionTarget(tx, {
+              bookingId: id,
+              roomId: dto.transferToRoomId,
+              moved,
+              staying,
+              newCheckOut,
+            });
+          } else if (blocked[0]) {
+            return this.offerExtensionRooms(tx, {
+              bookingId: id,
+              blocked: blocked[0],
+              staying,
+              newCheckOut,
+              categoryCode: dto.offerCategoryCode,
+            });
+          }
+
+          const money = calcRoomsExtendMoney({
             previousCheckIn: booking.checkIn,
             previousCheckOut: booking.checkOut,
             newCheckOut,
-            counts,
-            prices,
+            rooms: staying.map((room) => ({
+              counts: room.counts,
+              prices: categoryPrices(
+                (room === moved && target ? target : room.segment.room)
+                  .category,
+              ),
+            })),
             previousTotal: booking.totalAmount,
             addedAmountOverride: dto.addedAmount,
           });
 
-          const extendFrom = booking.checkOut;
-          const offerCategoryCode = (
-            dto.offerCategoryCode ?? last.room.category.code
-          ).toLowerCase();
-
-          // Path A: transfer-to-room for the extension tail only.
-          if (dto.transferToRoomId) {
-            if (dto.transferToRoomId === last.roomId) {
-              throw new BadRequestException(
-                'transferToRoomId must differ from the current room',
-              );
-            }
-            const lockIds = [last.roomId, dto.transferToRoomId].sort();
-            await tx.$queryRaw`
-              SELECT id FROM rooms
-              WHERE id IN (${Prisma.join(lockIds.map((rid) => Prisma.sql`${rid}::uuid`))})
-              ORDER BY id
-              FOR UPDATE
-            `;
-
-            const target = await tx.room.findUnique({
-              where: { id: dto.transferToRoomId },
-              include: { category: true, cottage: true },
-            });
-            if (!target || !target.isActive || !target.cottage.isActive) {
-              throw new BadRequestException('Transfer target room is not available');
-            }
-            if (target.capacity < beds) {
-              throw new BadRequestException(
-                `Room capacity (${target.capacity}) is less than occupying guests (${beds})`,
-              );
-            }
-
-            await this.availability.assertRoomAcceptsGuests(
-              target.id,
-              target.capacity,
-              beds,
-              extendFrom,
-              newCheckOut,
-              tx,
-              { excludeBookingId: id },
-            );
-
-            // Extension on a different category → age-price the added nights there.
-            const targetPrices = categoryPrices(target.category);
-            const extendMoney =
-              target.categoryId === last.room.categoryId
-                ? money
-                : calcExtendMoney({
-                    previousCheckIn: booking.checkIn,
-                    previousCheckOut: booking.checkOut,
-                    newCheckOut,
-                    counts,
-                    prices: targetPrices,
-                    previousTotal: booking.totalAmount,
-                    addedAmountOverride: dto.addedAmount,
-                  });
-
-            await tx.bookingRoom.update({
-              where: { id: last.id },
-              data: { skipCleaningBuffer: true },
-            });
-
-            const newSeg = await tx.bookingRoom.create({
-              data: {
-                bookingId: id,
+          let newSegmentId: string | null = null;
+          for (const [index, room] of staying.entries()) {
+            const added = money.roomAmounts[index]!;
+            if (room === moved && target) {
+              const created = await this.appendSegment(tx, booking, {
+                after: room.segment,
                 roomId: target.id,
-                bedsBooked: beds,
-                checkIn: extendFrom,
+                beds: room.beds,
                 checkOut: newCheckOut,
-                isActive: true,
-                segmentIndex: last.segmentIndex + 1,
-                amount: extendMoney.appliedAddedAmount,
-                skipCleaningBuffer: false,
-              },
-            });
-
-            const finalTotal = extendMoney.newTotal;
-            const remainingAmount = calcRemainingAfterTotalChange(
-              finalTotal,
-              booking.paidAmount,
-            );
-            let paymentStatus = booking.paymentStatus;
-            if (booking.paidAmount.gte(finalTotal) && finalTotal.gt(0)) {
-              paymentStatus = PaymentStatus.paid_full;
-            } else if (
-              booking.paidAmount.gte(booking.depositAmount) &&
-              booking.paidAmount.gt(0)
-            ) {
-              paymentStatus = PaymentStatus.deposit_paid;
-            }
-
-            const afterRooms = await tx.bookingRoom.findMany({
-              where: { bookingId: id },
-              include: {
-                room: { include: { cottage: true, category: true } },
-              },
-              orderBy: { segmentIndex: 'asc' },
-            });
-            const priceBreakdown = buildPriceBreakdown({
-              segments: afterRooms.map((br) => ({
-                segmentIndex: br.segmentIndex,
-                bookingRoomId: br.id,
-                roomId: br.roomId,
-                checkIn: br.checkIn,
-                checkOut: br.checkOut,
-                bedsBooked: br.bedsBooked,
-                amount: br.amount ?? 0,
-                isActive: br.isActive,
-                nights: nightsBetween(br.checkIn, br.checkOut),
-                nightlySubtotal: decimalToString(
-                  calcNightlySubtotal(counts, categoryPrices(br.room.category)),
-                ),
-                categoryCode: br.room.category.code,
-                roomNumber: br.room.number,
-              })),
-              total: finalTotal,
-              lastAdjustment: {
-                operation: 'extend',
-                amount: decimalToString(extendMoney.appliedAddedAmount),
-                note: dto.note,
-              },
-            });
-
-            const after = await tx.booking.update({
-              where: { id },
-              data: {
-                checkOut: newCheckOut,
-                totalAmount: finalTotal,
-                remainingAmount,
-                paymentStatus,
-                priceBreakdown:
-                  priceBreakdown as unknown as Prisma.InputJsonValue,
-              },
-              include: {
-                customer: true,
-                bookingRooms: {
-                  include: {
-                    room: { include: { cottage: true, category: true } },
-                  },
-                  orderBy: { segmentIndex: 'asc' },
+                amount: added,
+              });
+              guests.set(created.id, room.counts);
+              newSegmentId = created.id;
+            } else {
+              await tx.bookingRoom.update({
+                where: { id: room.segment.id },
+                data: {
+                  checkOut: newCheckOut,
+                  amount: room.amount.add(added).toDecimalPlaces(2),
                 },
-              },
-            });
-
-            await tx.auditLog.create({
-              data: {
-                actorType: actor.type,
-                actorId: actor.id,
-                entity: 'booking',
-                entityId: id,
-                action: 'extend_via_transfer',
-                diff: {
-                  before: {
-                    checkOut: formatLocalDate(booking.checkOut),
-                    checkOutTime: formatLocalTime(booking.checkOut),
-                    totalAmount: decimalToString(booking.totalAmount),
-                    roomId: last.roomId,
-                  },
-                  after: {
-                    checkOut: formatLocalDate(newCheckOut),
-                    checkOutTime: formatLocalTime(newCheckOut),
-                    totalAmount: decimalToString(finalTotal),
-                    addedAmount: decimalToString(
-                      extendMoney.appliedAddedAmount,
-                    ),
-                    transferToRoomId: target.id,
-                    newSegmentId: newSeg.id,
-                    skipCleaningBufferOnPrior: true,
-                    priceBreakdown,
-                  },
-                },
-              },
-            });
-
-            const transferredPayload: BookingTransferredPayload = {
-              booking: this.toSnapshot(after),
-              operation: 'extend',
-              transferAt: formatTransferAt(extendFrom),
-              from: {
-                roomId: last.roomId,
-                roomNumber: last.room.number,
-                cottageName: last.room.cottage.name,
-                categoryCode: last.room.category.code,
-                segmentIndex: last.segmentIndex,
-              },
-              to: {
-                roomId: target.id,
-                roomNumber: target.number,
-                cottageName: target.cottage.name,
-                categoryCode: target.category.code,
-                segmentIndex: last.segmentIndex + 1,
-              },
-              releasedBeds: beds,
-              surchargeAmount: decimalToString(extendMoney.appliedAddedAmount),
-              priceBreakdown,
-              previousCheckOut: formatLocalDate(booking.checkOut),
-              previousCheckOutTime: formatLocalTime(booking.checkOut),
-            };
-
-            return {
-              kind: 'ok' as const,
-              booking: after,
-              money: extendMoney,
-              priceBreakdown,
-              transferredPayload,
-              previousCheckOut: booking.checkOut,
-            };
-          }
-
-          // Path B: extend same room.
-          await tx.$queryRaw`
-            SELECT id FROM rooms WHERE id = ${last.roomId}::uuid FOR UPDATE
-          `;
-
-          try {
-            await this.availability.assertRoomAcceptsGuests(
-              last.roomId,
-              last.room.capacity,
-              beds,
-              extendFrom,
-              newCheckOut,
-              tx,
-              { excludeBookingId: id },
-            );
-          } catch (err) {
-            if (!(err instanceof ConflictException)) {
-              throw err;
+              });
             }
-            // Build transfer offers (same / chosen class) for the extension window.
-            const candidates = await this.availability.resolveBookableRooms({
-              categoryCode: offerCategoryCode,
-              minCapacity: beds,
-            });
-            const offers: Array<{
-              id: string;
-              number: string;
-              capacity: number;
-              categoryCode: string;
-              cottageName: string;
-              priceAdult: string;
-              priceChild: string;
-              priceInfant: string;
-            }> = [];
-            for (const room of candidates) {
-              if (room.id === last.roomId) {
-                continue;
-              }
-              const snap = await this.availability.getRoomStaySnapshot(
-                room.id,
-                room.capacity,
-                extendFrom,
-                newCheckOut,
-                tx,
-                { excludeBookingId: id },
-              );
-              if (
-                snap.remainingBeds >= beds &&
-                !snap.locked
-              ) {
-                offers.push({
-                  id: room.id,
-                  number: room.number,
-                  capacity: room.capacity,
-                  categoryCode: room.categoryCode,
-                  cottageName: room.cottageName,
-                  priceAdult: decimalToString(room.priceAdult),
-                  priceChild: decimalToString(room.priceChild),
-                  priceInfant: decimalToString(room.priceInfant),
-                });
-              }
-            }
-            return {
-              kind: 'blocked' as const,
-              message:
-                'Продление в текущем номере невозможно: места заняты. Предложен перенос в свободный номер того же класса.',
-              code: 'EXTEND_BLOCKED',
-              transferOffers: offers,
-              requested: {
-                from: extendFrom.toISOString(),
-                to: newCheckOut.toISOString(),
-                beds,
-                categoryCode: offerCategoryCode,
-              },
-            };
           }
-
-          await tx.bookingRoom.update({
-            where: { id: last.id },
-            data: {
-              checkOut: newCheckOut,
-              amount: toDecimal(last.amount ?? booking.totalAmount)
-                .add(money.appliedAddedAmount)
-                .toDecimalPlaces(2),
-            },
-          });
 
           const finalTotal = money.newTotal;
           const remainingAmount = calcRemainingAfterTotalChange(
@@ -2619,22 +2096,7 @@ export class BookingsService {
             orderBy: { segmentIndex: 'asc' },
           });
           const priceBreakdown = buildPriceBreakdown({
-            segments: afterRooms.map((br) => ({
-              segmentIndex: br.segmentIndex,
-              bookingRoomId: br.id,
-              roomId: br.roomId,
-              checkIn: br.checkIn,
-              checkOut: br.checkOut,
-              bedsBooked: br.bedsBooked,
-              amount: br.amount ?? 0,
-              isActive: br.isActive,
-              nights: nightsBetween(br.checkIn, br.checkOut),
-              nightlySubtotal: decimalToString(
-                calcNightlySubtotal(counts, categoryPrices(br.room.category)),
-              ),
-              categoryCode: br.room.category.code,
-              roomNumber: br.room.number,
-            })),
+            segments: this.describeSegments(afterRooms, guests),
             total: finalTotal,
             lastAdjustment: {
               operation: 'extend',
@@ -2653,15 +2115,7 @@ export class BookingsService {
               priceBreakdown:
                 priceBreakdown as unknown as Prisma.InputJsonValue,
             },
-            include: {
-              customer: true,
-              bookingRooms: {
-                include: {
-                  room: { include: { cottage: true, category: true } },
-                },
-                orderBy: { segmentIndex: 'asc' },
-              },
-            },
+            include: BOOKING_WITH_ROOMS,
           });
 
           await tx.auditLog.create({
@@ -2670,64 +2124,83 @@ export class BookingsService {
               actorId: actor.id,
               entity: 'booking',
               entityId: id,
-              action: 'extend',
+              action: moved ? 'extend_via_transfer' : 'extend',
               diff: {
                 before: {
                   checkOut: formatLocalDate(booking.checkOut),
                   checkOutTime: formatLocalTime(booking.checkOut),
                   totalAmount: decimalToString(booking.totalAmount),
                   remainingAmount: decimalToString(booking.remainingAmount),
+                  rooms: staying.map((room) => room.segment.room.number),
                 },
                 after: {
                   checkOut: formatLocalDate(newCheckOut),
                   checkOutTime: formatLocalTime(newCheckOut),
                   totalAmount: decimalToString(finalTotal),
                   remainingAmount: decimalToString(remainingAmount),
+                  rooms: staying.map((room) =>
+                    room === moved && target
+                      ? target.number
+                      : room.segment.room.number,
+                  ),
                   addedNights: money.addedNights,
                   addedAmount: decimalToString(money.appliedAddedAmount),
                   catalogAddedAmount: decimalToString(
                     money.catalogAddedAmount,
                   ),
                   paidAmount: decimalToString(booking.paidAmount),
+                  ...(moved && target
+                    ? { transferToRoomId: target.id, newSegmentId }
+                    : {}),
                   priceBreakdown,
                 },
               },
             },
           });
 
-            const transferredPayload: BookingTransferredPayload = {
-              booking: this.toSnapshot(after),
-              operation: 'extend',
-              transferAt: formatTransferAt(extendFrom),
-              from: {
-                roomId: last.roomId,
-                roomNumber: last.room.number,
-                cottageName: last.room.cottage.name,
-                categoryCode: last.room.category.code,
-                segmentIndex: last.segmentIndex,
-              },
-              to: {
-                roomId: last.roomId,
-                roomNumber: last.room.number,
-                cottageName: last.room.cottage.name,
-                categoryCode: last.room.category.code,
-                segmentIndex: last.segmentIndex,
-              },
-              releasedBeds: 0,
-              surchargeAmount: decimalToString(money.appliedAddedAmount),
-              priceBreakdown,
-              previousCheckOut: formatLocalDate(booking.checkOut),
-              previousCheckOutTime: formatLocalTime(booking.checkOut),
-            };
+          const lead = moved ?? staying[staying.length - 1]!;
+          const from = {
+            roomId: lead.segment.roomId,
+            roomNumber: lead.segment.room.number,
+            cottageName: lead.segment.room.cottage.name,
+            categoryCode: lead.segment.room.category.code,
+            segmentIndex: lead.segment.segmentIndex,
+          };
+          const transferredPayload: BookingTransferredPayload = {
+            booking: this.toSnapshot(after),
+            operation: 'extend',
+            transferAt: formatTransferAt(lead.segment.checkOut),
+            from,
+            to:
+              moved && target
+                ? {
+                    roomId: target.id,
+                    roomNumber: target.number,
+                    cottageName: target.cottage.name,
+                    categoryCode: target.category.code,
+                    segmentIndex: lead.segment.segmentIndex + 1,
+                  }
+                : from,
+            releasedBeds: moved ? moved.beds : 0,
+            surchargeAmount: decimalToString(money.appliedAddedAmount),
+            priceBreakdown,
+            previousCheckOut: formatLocalDate(booking.checkOut),
+            previousCheckOutTime: formatLocalTime(booking.checkOut),
+            alsoExtended: staying
+              .filter((room) => room !== lead)
+              .map((room) => ({
+                cottageName: room.segment.room.cottage.name,
+                roomNumber: room.segment.room.number,
+              })),
+          };
 
-            return {
-              kind: 'ok' as const,
-              booking: after,
-              money,
-              priceBreakdown,
-              transferredPayload,
-              previousCheckOut: booking.checkOut,
-            };
+          return {
+            kind: 'ok' as const,
+            booking: after,
+            money,
+            priceBreakdown,
+            transferredPayload,
+          };
         },
         {
           isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
@@ -2775,37 +2248,194 @@ export class BookingsService {
     }
   }
 
+  /** The room where the guests of `moved` will spend the added nights. */
+  private async findExtensionTarget(
+    tx: Prisma.TransactionClient,
+    params: {
+      bookingId: string;
+      roomId: string;
+      moved: StayingRoom;
+      staying: readonly StayingRoom[];
+      newCheckOut: Date;
+    },
+  ): Promise<BookingRoomDetails> {
+    const { moved, newCheckOut } = params;
+    if (params.roomId === moved.segment.roomId) {
+      throw new BadRequestException(
+        'transferToRoomId must differ from the current room',
+      );
+    }
+    if (params.staying.some((r) => r.segment.roomId === params.roomId)) {
+      throw new BadRequestException(
+        'В выбранном номере уже живут другие гости этой же брони.',
+      );
+    }
+    const target = await tx.room.findUnique({
+      where: { id: params.roomId },
+      include: { category: true, cottage: true },
+    });
+    if (!target || !target.isActive || !target.cottage.isActive) {
+      throw new BadRequestException('Transfer target room is not available');
+    }
+    if (target.capacity + STAFF_EXTRA_GUESTS < moved.beds) {
+      throw new BadRequestException(
+        `Room capacity (${target.capacity}) plus ${STAFF_EXTRA_GUESTS} extra allowed guests is less than occupying guests (${moved.beds})`,
+      );
+    }
+    await this.availability.assertRoomAcceptsGuests(
+      target.id,
+      target.capacity,
+      moved.beds,
+      moved.segment.checkOut,
+      newCheckOut,
+      tx,
+      {
+        excludeBookingId: params.bookingId,
+        maxExtraCapacity: STAFF_EXTRA_GUESTS,
+      },
+    );
+    return target;
+  }
+
+  /** The room is taken for the added nights: offer free rooms of the same class. */
+  private async offerExtensionRooms(
+    tx: Prisma.TransactionClient,
+    params: {
+      bookingId: string;
+      blocked: StayingRoom;
+      staying: readonly StayingRoom[];
+      newCheckOut: Date;
+      categoryCode?: string;
+    },
+  ) {
+    const { blocked, staying, newCheckOut } = params;
+    const { segment, beds } = blocked;
+    const categoryCode = (
+      params.categoryCode ?? segment.room.category.code
+    ).toLowerCase();
+    const ownRooms = new Set(staying.map((room) => room.segment.roomId));
+    const candidates = await this.availability.resolveBookableRooms({
+      categoryCode,
+      minCapacity: beds,
+    });
+
+    const transferOffers: Array<{
+      id: string;
+      number: string;
+      capacity: number;
+      categoryCode: string;
+      cottageName: string;
+      priceAdult: string;
+      priceChild: string;
+      priceInfant: string;
+    }> = [];
+    for (const room of candidates) {
+      if (ownRooms.has(room.id)) {
+        continue;
+      }
+      // No extra beds here: offer only rooms with enough regular places.
+      const fits = await this.availability.roomAcceptsGuests(
+        room.id,
+        room.capacity,
+        beds,
+        segment.checkOut,
+        newCheckOut,
+        tx,
+        { excludeBookingId: params.bookingId },
+      );
+      if (fits) {
+        transferOffers.push({
+          id: room.id,
+          number: room.number,
+          capacity: room.capacity,
+          categoryCode: room.categoryCode,
+          cottageName: room.cottageName,
+          priceAdult: decimalToString(room.priceAdult),
+          priceChild: decimalToString(room.priceChild),
+          priceInfant: decimalToString(room.priceInfant),
+        });
+      }
+    }
+
+    return {
+      kind: 'blocked' as const,
+      message:
+        staying.length === 1
+          ? 'Продление в текущем номере невозможно: места заняты. Предложен перенос в свободный номер того же класса.'
+          : `Номер ${segment.room.number} на эти дату и время занят, остальные номера брони можно продлить. Выберите, куда перенести гостей номера ${segment.room.number}.`,
+      code: 'EXTEND_BLOCKED',
+      transferOffers,
+      requested: {
+        bookingRoomId: segment.id,
+        from: segment.checkOut.toISOString(),
+        to: newCheckOut.toISOString(),
+        beds,
+        categoryCode,
+      },
+    };
+  }
+
+  /** The party of `after` goes on in another room right when that segment ends. */
+  private async appendSegment(
+    tx: Prisma.TransactionClient,
+    booking: BookingWithRooms,
+    params: {
+      after: BookingSegment;
+      roomId: string;
+      beds: number;
+      checkOut: Date;
+      amount: Decimal;
+    },
+  ) {
+    const { after } = params;
+    await tx.bookingRoom.updateMany({
+      where: {
+        bookingId: booking.id,
+        segmentIndex: { gt: after.segmentIndex },
+      },
+      data: { segmentIndex: { increment: 1 } },
+    });
+    await tx.bookingRoom.update({
+      where: { id: after.id },
+      data: { skipCleaningBuffer: true },
+    });
+    return tx.bookingRoom.create({
+      data: {
+        bookingId: booking.id,
+        roomId: params.roomId,
+        bedsBooked: params.beds,
+        checkIn: after.checkOut,
+        checkOut: params.checkOut,
+        isActive: true,
+        segmentIndex: after.segmentIndex + 1,
+        amount: params.amount,
+        skipCleaningBuffer: false,
+      },
+    });
+  }
+
   /** Cancel expired pending_payment holds and free inventory. */
   async expireHolds(): Promise<number> {
-    const now = new Date();
     const expired = await this.prisma.booking.findMany({
-      where: {
-        status: BookingStatus.pending_payment,
-        expiresAt: { lt: now },
-      },
+      where: expiredHoldWhere(new Date()),
       select: { id: true },
     });
 
     let count = 0;
     for (const row of expired) {
-      const cancelledId = await this.prisma.$transaction(async (tx) => {
-        const current = await tx.booking.findUnique({ where: { id: row.id } });
-        if (
-          !current ||
-          current.status !== BookingStatus.pending_payment ||
-          !current.expiresAt ||
-          current.expiresAt >= new Date()
-        ) {
+      const cancelled = await this.prisma.$transaction(async (tx) => {
+        // Staff may have taken a payment or confirmed it while we were waiting.
+        const current = await lockBooking(tx, row.id);
+        if (!isHoldExpired(current, new Date())) {
           return null;
         }
 
-        await tx.booking.update({
-          where: { id: row.id },
-          data: { status: BookingStatus.cancelled },
-        });
         await tx.bookingRoom.updateMany({
           where: { bookingId: row.id },
           data: { isActive: false },
+        });
+        await this.roomLocks.releaseForBooking(tx, row.id, {
+          type: ActorType.system,
         });
         await tx.auditLog.create({
           data: {
@@ -2820,33 +2450,203 @@ export class BookingsService {
             },
           },
         });
-        return row.id;
+        return tx.booking.update({
+          where: { id: row.id },
+          data: { status: BookingStatus.cancelled },
+          include: BOOKING_WITH_ROOMS,
+        });
       });
 
-      if (!cancelledId) {
-        continue;
-      }
-      count += 1;
-
-      const booking = await this.prisma.booking.findUnique({
-        where: { id: cancelledId },
-        include: {
-          customer: true,
-          bookingRooms: {
-            include: {
-              room: { include: { cottage: true, category: true } },
-            },
-          },
-        },
-      });
-      if (booking) {
+      if (cancelled) {
+        count += 1;
         this.events.emit(
           BOOKING_HOLD_EXPIRED_EVENT,
-          this.toSnapshot(booking),
+          this.toSnapshot(cancelled),
         );
       }
     }
     return count;
+  }
+
+  /**
+   * Edit of a booking with several rooms — a group or a party that moved during the
+   * stay. Every segment gets its new room, dates and guests, and a new amount only
+   * if something it is priced by has changed.
+   */
+  private async editSegments(
+    tx: Prisma.TransactionClient,
+    booking: BookingWithRooms,
+    edit: {
+      totals: GuestCounts;
+      stay: StayBounds | null;
+      requested: readonly SegmentRequest[];
+    },
+  ) {
+    const plan = planSegmentEdit({
+      segments: booking.bookingRooms.filter((br) => br.isActive),
+      totalsBefore: booking,
+      totals: edit.totals,
+      priceBreakdown: booking.priceBreakdown,
+      from: booking,
+      to: edit.stay,
+      requested: edit.requested,
+    });
+
+    const targetIds = plan.map((p) => p.roomId);
+    await lockRoomRows(tx, targetIds);
+    const targets = new Map(
+      (
+        await tx.room.findMany({
+          where: { id: { in: targetIds } },
+          include: { category: true, cottage: true },
+        })
+      ).map((room) => [room.id, room]),
+    );
+
+    let total = new Decimal(0);
+    let deposit = new Decimal(0);
+    let repriced = false;
+    let changed = false;
+    const guests = new Map<string, GuestCounts>();
+
+    for (const planned of plan) {
+      const { segment, beds, checkIn, checkOut } = planned;
+      const target = targets.get(planned.roomId);
+      if (!target) {
+        throw new NotFoundException('One or more target rooms not found');
+      }
+      if (!target.isActive || !target.cottage.isActive) {
+        throw new BadRequestException(
+          `Target room ${target.number} is not available`,
+        );
+      }
+      if (!target.category.isActive) {
+        throw new BadRequestException(
+          `Target category for room ${target.number} is not available`,
+        );
+      }
+      if (planned.needsPlace) {
+        if (target.capacity + STAFF_EXTRA_GUESTS < beds) {
+          throw new BadRequestException(
+            `Room ${target.number} capacity (${target.capacity}) plus ${STAFF_EXTRA_GUESTS} extra allowed guests is less than occupying guests (${beds}; infants excluded)`,
+          );
+        }
+        const accepts = await this.availability.roomAcceptsGuests(
+          target.id,
+          target.capacity,
+          beds,
+          checkIn,
+          checkOut,
+          tx,
+          { excludeBookingId: booking.id, maxExtraCapacity: STAFF_EXTRA_GUESTS },
+        );
+        if (!accepts) {
+          throw new ConflictException(
+            `Номер ${target.number}: ${BEDS_UNAVAILABLE_MESSAGE}`,
+          );
+        }
+      }
+
+      const keepsPrice =
+        !planned.priceChanged &&
+        target.categoryId === segment.room.categoryId;
+      const amount =
+        keepsPrice && segment.amount
+          ? segment.amount
+          : calcTotalAmount(
+              planned.nights,
+              planned.guests,
+              categoryPrices(target.category),
+            );
+      repriced ||= !keepsPrice;
+      changed ||=
+        !keepsPrice ||
+        target.id !== segment.roomId ||
+        checkIn.getTime() !== segment.checkIn.getTime() ||
+        checkOut.getTime() !== segment.checkOut.getTime();
+      total = total.add(amount);
+      deposit = deposit.add(
+        calcDepositAmount(amount, target.category.depositPercent),
+      );
+      guests.set(segment.id, planned.guests);
+
+      await tx.bookingRoom.update({
+        where: { id: segment.id },
+        data: {
+          roomId: target.id,
+          bedsBooked: beds,
+          checkIn,
+          checkOut,
+          amount,
+        },
+      });
+    }
+
+    const rooms = await tx.bookingRoom.findMany({
+      where: { bookingId: booking.id, isActive: true },
+      include: { room: { include: { cottage: true, category: true } } },
+      orderBy: { segmentIndex: 'asc' },
+    });
+    return { rooms, guests, total, deposit, repriced, changed };
+  }
+
+  /** Segment rows of price_breakdown, each with its own guests. */
+  private describeSegments(
+    rooms: readonly BookingSegment[],
+    guests: ReadonlyMap<string, GuestCounts>,
+  ) {
+    return rooms.map((br) => {
+      const counts = guests.get(br.id);
+      return {
+        segmentIndex: br.segmentIndex,
+        bookingRoomId: br.id,
+        roomId: br.roomId,
+        checkIn: br.checkIn,
+        checkOut: br.checkOut,
+        bedsBooked: br.bedsBooked,
+        amount: br.amount ?? 0,
+        isActive: br.isActive,
+        guests: counts,
+        nights: nightsBetween(br.checkIn, br.checkOut),
+        nightlySubtotal: counts
+          ? decimalToString(
+              calcNightlySubtotal(counts, categoryPrices(br.room.category)),
+            )
+          : undefined,
+        categoryCode: br.room.category.code,
+        roomNumber: br.room.number,
+      };
+    });
+  }
+
+  /** Fields compared for the audit log and the "booking edited" message. */
+  private toDiffFields(booking: BookingWithRooms) {
+    const active = booking.bookingRooms.filter((br) => br.isActive);
+    const current = active[active.length - 1] ?? booking.bookingRooms[0];
+    return {
+      firstName: booking.customer.firstName,
+      lastName: booking.customer.lastName,
+      phone: booking.customer.phone,
+      roomId: current?.roomId ?? '',
+      roomNumber: active.map((br) => br.room.number).join(', '),
+      cottageName: current?.room.cottage.name ?? '',
+      category: current?.room.category.name ?? '',
+      checkIn: formatLocalDate(booking.checkIn),
+      checkOut: formatLocalDate(booking.checkOut),
+      checkInTime: formatLocalTime(booking.checkIn),
+      checkOutTime: formatLocalTime(booking.checkOut),
+      notes: booking.notes ?? '',
+      priceOriginal: decimalToString(booking.priceOriginal),
+      totalAmount: decimalToString(booking.totalAmount),
+      depositAmount: decimalToString(booking.depositAmount),
+      paidAmount: decimalToString(booking.paidAmount),
+      remainingAmount: decimalToString(booking.remainingAmount),
+      bedsTotal: String(booking.bedsTotal),
+      adults: String(booking.adults),
+      children: String(booking.children),
+      infants: String(booking.infants),
+      paymentStatus: booking.paymentStatus,
+    };
   }
 
   private toSnapshot(
@@ -2953,6 +2753,18 @@ export class BookingsService {
       }>;
     },
   ) {
+    const guests = guestsBySegment(
+      booking.bookingRooms.map((br) => ({
+        id: br.id,
+        roomId: br.room.id,
+        segmentIndex: br.segmentIndex ?? 0,
+        bedsBooked: br.bedsBooked,
+        checkIn: br.checkIn,
+        checkOut: br.checkOut,
+      })),
+      booking,
+      booking.priceBreakdown,
+    );
     return {
       id: booking.id,
       publicCode: booking.publicCode,
@@ -2991,6 +2803,9 @@ export class BookingsService {
         number: br.room.number,
         capacity: br.room.capacity,
         bedsBooked: br.bedsBooked,
+        adults: guests.get(br.id)!.adults,
+        children: guests.get(br.id)!.children,
+        infants: guests.get(br.id)!.infants,
         checkIn: formatLocalDate(br.checkIn),
         checkOut: formatLocalDate(br.checkOut),
         checkInTime: formatLocalTime(br.checkIn),

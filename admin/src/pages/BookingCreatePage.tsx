@@ -16,6 +16,7 @@ import {
   Select,
   TextArea,
 } from '../components/ui';
+import { maxGuests, splitGuests } from '../lib/booking-rooms';
 import {
   addDaysIso,
   calcAgeTotal,
@@ -38,79 +39,6 @@ interface RoomGuestDivision {
   beds: number;
   room?: AvailableRoom;
   exceeds: boolean;
-}
-
-function divideGuestsAcrossRooms(
-  adults: number,
-  children: number,
-  infants: number,
-  selectedRooms: (AvailableRoom | undefined)[],
-): RoomGuestDivision[] {
-  if (selectedRooms.length === 0) return [];
-  if (selectedRooms.length === 1) {
-    const room = selectedRooms[0];
-    const beds = occupyingBeds(adults, children);
-    const maxAllowed = room ? room.capacity + 2 : 0;
-    return [
-      {
-        adults,
-        children,
-        infants,
-        beds,
-        room,
-        exceeds: room ? beds > maxAllowed : false,
-      },
-    ];
-  }
-
-  let remAdults = adults;
-  let remChildren = children;
-  let remInfants = infants;
-
-  return selectedRooms.map((room, idx) => {
-    const isLast = idx === selectedRooms.length - 1;
-    if (isLast) {
-      const roomAdults = remAdults;
-      const roomChildren = remChildren;
-      const roomInfants = remInfants;
-      const beds = occupyingBeds(roomAdults, roomChildren);
-      const maxAllowed = room ? room.capacity + 2 : 0;
-      return {
-        adults: roomAdults,
-        children: roomChildren,
-        infants: roomInfants,
-        beds,
-        room,
-        exceeds: room ? beds > maxAllowed : false,
-      };
-    }
-
-    const cap = room ? room.capacity : 0;
-    const allocAdults = Math.min(remAdults, cap);
-    remAdults -= allocAdults;
-
-    const bedsLeft = Math.max(0, cap - allocAdults);
-    const allocChildren = Math.min(remChildren, bedsLeft);
-    remChildren -= allocChildren;
-
-    const allocInfants = Math.min(
-      remInfants,
-      Math.ceil(infants / selectedRooms.length),
-    );
-    remInfants -= allocInfants;
-
-    const beds = occupyingBeds(allocAdults, allocChildren);
-    const maxAllowed = room ? room.capacity + 2 : 0;
-
-    return {
-      adults: allocAdults,
-      children: allocChildren,
-      infants: allocInfants,
-      beds,
-      room,
-      exceeds: room ? beds > maxAllowed : false,
-    };
-  });
 }
 
 export function BookingCreatePage() {
@@ -218,13 +146,25 @@ export function BookingCreatePage() {
     return roomIds.map((id) => rooms.find((r) => r.id === id));
   }, [roomIds, rooms]);
 
-  const divisions = useMemo(() => {
-    return divideGuestsAcrossRooms(
-      form.adults,
-      form.children,
-      form.infants,
-      selectedRooms,
+  const divisions = useMemo<RoomGuestDivision[]>(() => {
+    const guests = splitGuests(
+      {
+        adults: form.adults,
+        children: form.children,
+        infants: form.infants,
+      },
+      selectedRooms.map((room) => room ?? { capacity: 0, remainingBeds: 0 }),
     );
+    return selectedRooms.map((room, index) => {
+      const counts = guests[index]!;
+      const beds = occupyingBeds(counts.adults, counts.children);
+      return {
+        ...counts,
+        beds,
+        room,
+        exceeds: room ? beds > maxGuests(room) : false,
+      };
+    });
   }, [form.adults, form.children, form.infants, selectedRooms]);
 
   function onAddRoom() {
@@ -302,27 +242,30 @@ export function BookingCreatePage() {
     };
   }, [divisions, nights, form.adults, depositByCategory]);
 
-  const totalCapacity = useMemo(() => {
-    return selectedRooms.reduce((sum, r) => sum + (r?.capacity ?? 0), 0);
+  const totalFreeBeds = useMemo(() => {
+    return selectedRooms.reduce((sum, r) => sum + (r?.remainingBeds ?? 0), 0);
   }, [selectedRooms]);
 
-  const totalMaxCapacity = useMemo(() => {
-    return selectedRooms.reduce((sum, r) => sum + (r ? r.capacity + 2 : 0), 0);
+  const totalMaxGuests = useMemo(() => {
+    return selectedRooms.reduce((sum, r) => sum + (r ? maxGuests(r) : 0), 0);
   }, [selectedRooms]);
 
   const hasExceeded = useMemo(() => {
     return divisions.some((d) => d.exceeds);
   }, [divisions]);
 
+  const hasEmptyRoom = bedsNeeded < roomIds.length;
+
   const canSubmit = useMemo(() => {
     return (
       !hasExceeded &&
+      !hasEmptyRoom &&
       form.adults >= 1 &&
       roomIds.length > 0 &&
       roomIds.every(Boolean) &&
       nights >= 1
     );
-  }, [hasExceeded, form.adults, roomIds, nights]);
+  }, [hasExceeded, hasEmptyRoom, form.adults, roomIds, nights]);
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
@@ -577,9 +520,8 @@ export function BookingCreatePage() {
             {roomIds.length > 1 ? (
               <p className="mt-1 text-xs text-[var(--muted)]">
                 {t('bookingCreate.roomsCapacityHint', {
-                  totalCap: totalCapacity,
+                  freeBeds: totalFreeBeds,
                   bedsNeeded,
-                  defaultValue: `Вместимость номеров: ${totalCapacity} мест (нужно ${bedsNeeded})`,
                 })}
               </p>
             ) : null}
@@ -589,9 +531,14 @@ export function BookingCreatePage() {
                 ⚠️{' '}
                 {t('bookingCreate.exceedsCapacityWarning', {
                   bedsNeeded,
-                  totalMax: totalMaxCapacity,
-                  defaultValue: `Превышена вместимость выбранных номеров (занято ${bedsNeeded}, максимум ${totalMaxCapacity}). Добавьте ещё номер.`,
+                  totalMax: totalMaxGuests,
                 })}
+              </p>
+            ) : null}
+
+            {hasEmptyRoom && form.adults >= 1 ? (
+              <p className="rounded border border-red-200 bg-red-50 p-2 text-xs text-red-700 font-medium">
+                ⚠️ {t('bookingCreate.emptyRoomWarning')}
               </p>
             ) : null}
           </div>

@@ -2,7 +2,7 @@ import dayjs from 'dayjs';
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { calendarApi } from '../api/adminApi';
+import { calendarApi, roomLocksApi } from '../api/adminApi';
 import { getErrorMessage } from '../api/client';
 import type { CalendarData } from '../api/types';
 import { DateField } from '../components/DateField';
@@ -115,6 +115,22 @@ export function CalendarPage() {
       cancelled = true;
     };
   }, [from, to]);
+
+  /** A closure without a booking has no card to open the room from. */
+  const handleOpenRoom = async (lock: CalendarData['locks'][number]) => {
+    const room = lock.roomNumber;
+    if (!confirm(t('bookingDetail.confirmOpenRoom', { room }))) return;
+    try {
+      await roomLocksApi.remove(lock.id);
+      setData((prev) =>
+        prev
+          ? { ...prev, locks: prev.locks.filter((l) => l.id !== lock.id) }
+          : prev,
+      );
+    } catch (err) {
+      setError(getErrorMessage(err));
+    }
+  };
 
   // Date range duration in days
   const rangeDays = useMemo(() => {
@@ -541,10 +557,9 @@ export function CalendarPage() {
                       {locked
                         ? dayLocks.map((lock) => {
                             const { inTime, outTime } = stayTimes(lock);
-                            return (
-                              <div
-                                key={lock.id}
-                                className="w-full truncate rounded px-0.5 text-center text-[9px] font-medium leading-4 text-white"
+                            const bar = (
+                              <span
+                                className="block w-full truncate rounded px-0.5 text-center text-[9px] font-medium leading-4 text-white"
                                 style={{ background: LOCK_COLOR }}
                                 title={t('calendar.lockTitle', {
                                   checkIn: `${formatDate(lock.checkIn)} ${inTime}`,
@@ -553,7 +568,26 @@ export function CalendarPage() {
                                 })}
                               >
                                 {t('calendar.lockLabel')}
-                              </div>
+                              </span>
+                            );
+                            // Opened again in the card of its booking or, without one, here.
+                            return lock.bookingId ? (
+                              <Link
+                                key={lock.id}
+                                to={`/bookings/${lock.bookingId}`}
+                                className="block w-full"
+                              >
+                                {bar}
+                              </Link>
+                            ) : (
+                              <button
+                                key={lock.id}
+                                type="button"
+                                className="block w-full"
+                                onClick={() => void handleOpenRoom(lock)}
+                              >
+                                {bar}
+                              </button>
                             );
                           })
                         : null}

@@ -8,6 +8,7 @@ import {
   Matches,
   MaxLength,
   Min,
+  ValidateIf,
 } from 'class-validator';
 
 /** Admin extend stay (TRANSFER.md §1, §4). */
@@ -32,7 +33,9 @@ export class ExtendBookingDto {
     description:
       'Editable charge for added nights (UZS). Defaults to catalog age pricing.',
   })
-  @IsOptional()
+  // Not IsOptional: it lets null through, and a price lost by the form (NaN turns
+  // into null in JSON) would silently become the catalog price.
+  @ValidateIf((_, value) => value !== undefined)
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)

@@ -16,8 +16,8 @@ export function sortCategories(categories) {
 
 /** Confirmed age-based prices (UZS / person / night) when API is down. */
 export const DEFAULT_AGE_PRICES = {
-  standart: { priceAdult: 600000, priceChild: 300000, priceInfant: 0 },
-  lux: { priceAdult: 800000, priceChild: 400000, priceInfant: 0 },
+  standart: { priceAdult: 800000, priceChild: 400000, priceInfant: 0 },
+  lux: { priceAdult: 1200000, priceChild: 600000, priceInfant: 0 },
 };
 
 /** @deprecated use DEFAULT_AGE_PRICES */

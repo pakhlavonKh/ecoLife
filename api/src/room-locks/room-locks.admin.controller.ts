@@ -1,4 +1,14 @@
-import { Body, Controller, Get, Post, Query, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiOperation,
@@ -47,5 +57,14 @@ export class RoomLocksAdminController {
       type: ActorType.admin,
       id: user.id,
     });
+  }
+
+  @Delete(':id')
+  @ApiOperation({ summary: 'Open a locked room again' })
+  remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.roomLocks.remove(id, { type: ActorType.admin, id: user.id });
   }
 }
